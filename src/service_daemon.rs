@@ -3141,15 +3141,7 @@ impl Zeroconf {
                     msg.additionals().len(),
                 );
                 if msg.is_query() {
-                    let querier_addr = pktinfo.addr_src;
-                    if is_off_link_unicast(&pktinfo.addr_dst, &querier_addr.ip(), &my_intf.addrs) {
-                        debug!(
-                            "handle_read: ignoring query sent to {} from off-link {}",
-                            pktinfo.addr_dst, querier_addr
-                        );
-                    } else {
-                        self.handle_query(msg, pkt_if_index, querier_addr);
-                    }
+                    self.handle_query(msg, pkt_if_index, pktinfo.addr_src, pktinfo.addr_dst);
                 } else if msg.is_response() {
                     self.handle_response(msg, pkt_if_index);
                 } else {
@@ -3913,7 +3905,15 @@ impl Zeroconf {
     }
 
     /// Handle incoming query packets, figure out whether and what to respond.
-    fn handle_query(&mut self, msg: DnsIncoming, if_index: u32, querier_addr: SocketAddr) {
+    ///
+    /// `dst` is the destination address in the IP header of the query.
+    fn handle_query(
+        &mut self,
+        msg: DnsIncoming,
+        if_index: u32,
+        querier_addr: SocketAddr,
+        dst: IpAddr,
+    ) {
         let querier_ip = querier_addr.ip();
         let is_ipv4 = querier_ip.is_ipv4();
 
@@ -3935,15 +3935,15 @@ impl Zeroconf {
             return;
         };
 
-        // RFC 6762 §11 (Source Address Check): a query from a source that is
-        // not on the link it arrived on is not answered. Multicast queries
-        // cannot cross a router, so such a query was sent to this host's
-        // unicast address from elsewhere, possibly with a spoofed source, and
-        // a reply would make this host a reflector.
-        if !is_on_link(&querier_ip, intf) {
+        // RFC 6762 §5.5: a query sent to this host's unicast address from a
+        // source that is not on the link it arrived on is not answered. It came
+        // from elsewhere, possibly with a spoofed source, and a reply would make
+        // this host a reflector. This check comes before anything else, so that
+        // such a query cannot affect our state either (e.g. probe tiebreaking).
+        if is_off_link_unicast(&dst, &querier_ip, &intf.addrs) {
             debug!(
-                "handle_query: ignoring query from {} not on the link of intf {}",
-                querier_ip, intf.name
+                "handle_query: ignoring query sent to {} from off-link {} on intf {}",
+                dst, querier_addr, intf.name
             );
             return;
         }
@@ -5957,20 +5957,6 @@ fn resolve_addr_to_index(if_kind: IfKind, interfaces: &[Interface]) -> IfKind {
     if_kind
 }
 
-/// Whether `addr` is on the link of `intf`: inside the subnet of one of its
-/// addresses, or a link-local address, which is on-link by definition.
-fn is_on_link(addr: &IpAddr, intf: &MyIntf) -> bool {
-    let link_local = match addr {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    };
-    link_local
-        || intf
-            .addrs
-            .iter()
-            .any(|if_addr| valid_ip_on_intf(addr, if_addr))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6829,7 +6815,12 @@ mod tests {
             .to_data_on_wire(MAX_PKT_DEFAULT, address.is_ipv4())
             .remove(0);
         let query = DnsIncoming::new(packet, interface).unwrap();
-        daemon.handle_query(query, index, (address, daemon.port).into());
+        daemon.handle_query(
+            query,
+            index,
+            (address, daemon.port).into(),
+            IpAddr::V4(GROUP_ADDR_V4),
+        );
         assert_eq!(daemon.delayed_responses.len(), 1);
         assert_eq!(daemon.delayed_responses[0].out.answers_count(), 1);
     }
@@ -9342,7 +9333,12 @@ mod tests {
         };
         let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
         let incoming = DnsIncoming::new(packets[0].clone(), interface.clone()).unwrap();
-        daemon.handle_query(incoming, index, querier.local_addr().unwrap());
+        daemon.handle_query(
+            incoming,
+            index,
+            querier.local_addr().unwrap(),
+            IpAddr::V4(GROUP_ADDR_V4),
+        );
         let mut data = [0; 4096];
         match querier.recv_from(&mut data) {
             Ok((length, _)) => Some(DnsIncoming::new(data[..length].to_vec(), interface).unwrap()),
@@ -9361,76 +9357,57 @@ mod tests {
     #[test]
     fn test_query_from_off_link_source_is_not_answered() {
         let (mut daemon, index) = negative_answer_test_daemon();
-        register_negative_answer_test_service(
-            &mut daemon,
-            index,
-            "offlink",
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        );
-        // Narrow the loopback interface to 127.0.0.1/32, so another loopback
-        // address stands in for a source off the link.
-        let intf = daemon.my_intfs.get_mut(&index).unwrap();
-        intf.addrs = std::iter::once(IfAddr::V4(Ifv4Addr {
-            ip: Ipv4Addr::LOCALHOST,
-            netmask: Ipv4Addr::new(255, 255, 255, 255),
-            prefixlen: 32,
-            broadcast: None,
-        }))
-        .collect();
 
-        let ask = |daemon: &mut super::Zeroconf, from: Ipv4Addr| -> bool {
-            let querier = UdpSocket::bind((from, 0)).unwrap();
-            querier
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .unwrap();
+        // Announced without probing, so that nothing is sent.
+        let mut service = ServiceInfo::new(
+            "_off-link._udp.local.",
+            "instance",
+            "off-link.local.",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8080,
+            None,
+        )
+        .unwrap();
+        service.set_status(index, crate::service_info::ServiceStatus::Announced);
+        daemon
+            .my_services
+            .insert(service.get_fullname().to_lowercase(), service);
+
+        // A PTR query from the mDNS port is answered after a delay (RFC 6762 §6),
+        // so an answer shows up in `delayed_responses` and nothing is sent.
+        let answers = |daemon: &mut super::Zeroconf, src: IpAddr, dst: IpAddr| -> usize {
+            daemon.delayed_responses.clear();
             let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
-            out.add_question("negative.local.", RRType::A);
+            out.add_question("_off-link._udp.local.", RRType::PTR);
+            let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
             let interface = InterfaceId {
                 name: "loopback-test".to_string(),
                 index,
             };
-            let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
-            let incoming = DnsIncoming::new(packets[0].clone(), interface).unwrap();
-            daemon.handle_query(incoming, index, querier.local_addr().unwrap());
-            let mut data = [0; 4096];
-            querier.recv_from(&mut data).is_ok()
+            let query = DnsIncoming::new(packet, interface).unwrap();
+            let port = daemon.port;
+            daemon.handle_query(query, index, (src, port).into(), dst);
+            daemon.delayed_responses.len()
         };
 
-        assert!(
-            ask(&mut daemon, Ipv4Addr::LOCALHOST),
-            "an on-link querier must be answered"
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let off_link = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let group = IpAddr::V4(GROUP_ADDR_V4);
+        assert_eq!(
+            answers(&mut daemon, localhost, localhost),
+            1,
+            "a unicast query from an on-link source must be answered"
         );
-        assert!(
-            !ask(&mut daemon, Ipv4Addr::new(127, 0, 0, 2)),
-            "an off-link querier must not be answered"
+        assert_eq!(
+            answers(&mut daemon, off_link, localhost),
+            0,
+            "a unicast query from an off-link source must be ignored"
         );
-    }
-
-    #[test]
-    fn test_link_local_sources_are_on_link() {
-        let intf = MyIntf {
-            name: "test".to_string(),
-            index: 1,
-            addrs: HashSet::new(),
-            max_packet_size_v4: MAX_PKT_DEFAULT,
-            max_packet_size_v6: MAX_PKT_DEFAULT,
-        };
-        assert!(super::is_on_link(
-            &IpAddr::V4(Ipv4Addr::new(169, 254, 7, 9)),
-            &intf
-        ));
-        assert!(super::is_on_link(
-            &IpAddr::V6("fe80::1".parse().unwrap()),
-            &intf
-        ));
-        assert!(!super::is_on_link(
-            &IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            &intf
-        ));
-        assert!(!super::is_on_link(
-            &IpAddr::V6("2001:db8::1".parse().unwrap()),
-            &intf
-        ));
+        assert_eq!(
+            answers(&mut daemon, off_link, group),
+            1,
+            "a query sent to the mDNS group is on-link whatever its source"
+        );
     }
 
     #[test]
