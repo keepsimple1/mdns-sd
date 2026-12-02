@@ -1053,7 +1053,8 @@ struct ReRun {
 struct DelayedResponse {
     /// When to send `out`.
     next_time: Instant,
-    out: DnsOutgoing,
+    query: DnsIncoming,
+    querier_addr: SocketAddr,
     if_index: u32,
     is_ipv4: bool,
 }
@@ -3882,8 +3883,40 @@ impl Zeroconf {
 
     /// Handle incoming query packets, figure out whether and what to respond.
     fn handle_query(&mut self, msg: DnsIncoming, if_index: u32, querier_addr: SocketAddr) {
-        let querier_ip = querier_addr.ip();
-        let is_ipv4 = querier_ip.is_ipv4();
+        let is_ipv4 = querier_addr.is_ipv4();
+        let (mut out, delayed) = self.build_query_response(&msg, if_index, querier_addr, true);
+        // Defer PTR responses (RFC 6762 §6).
+        if delayed && out.answers_count() > 0 {
+            self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
+            let delay =
+                fastrand::u64(SHARED_RESPONSE_DELAY_MIN_MILLIS..SHARED_RESPONSE_DELAY_MAX_MILLIS);
+            let next_time = Instant::now() + Duration::from_millis(delay);
+            self.delayed_responses.push(DelayedResponse {
+                next_time,
+                query: msg,
+                querier_addr,
+                if_index,
+                is_ipv4,
+            });
+            self.add_timer(next_time);
+            return;
+        }
+
+        if out.answers_count() > 0 {
+            self.send_response(&mut out, &msg, if_index, querier_addr);
+        }
+
+        self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
+    }
+
+    fn build_query_response(
+        &mut self,
+        msg: &DnsIncoming,
+        if_index: u32,
+        querier_addr: SocketAddr,
+        tiebreak: bool,
+    ) -> (DnsOutgoing, bool) {
+        let is_ipv4 = querier_addr.is_ipv4();
 
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         let mut delayed = false;
@@ -3895,12 +3928,12 @@ impl Zeroconf {
 
         let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) else {
             debug!("missing dns registry for intf {}", if_index);
-            return;
+            return (out, delayed);
         };
 
         let Some(intf) = self.my_intfs.get(&if_index) else {
             debug!("handle_query: no intf found for index {if_index}");
-            return;
+            return (out, delayed);
         };
 
         for question in msg.questions().iter() {
@@ -3925,21 +3958,21 @@ impl Zeroconf {
                     }
 
                     if service.matches_type_or_subtype(q_name) {
-                        out.add_answer_with_additionals(&msg, service, intf, dns_registry, is_ipv4);
+                        out.add_answer_with_additionals(msg, service, intf, dns_registry, is_ipv4);
                     } else if q_name == META_QUERY {
                         let ttl = service.get_other_ttl();
                         let alias = service.get_type().to_string();
                         let ptr = DnsPointer::new(q_name, RRType::PTR, CLASS_IN, ttl, alias);
-                        if !out.add_answer(&msg, ptr) {
+                        if !out.add_answer(msg, ptr) {
                             trace!("answer was not added for meta-query {:?}", question);
                         }
                     }
                 }
             } else {
                 // Simultaneous Probe Tiebreaking (RFC 6762 section 8.2)
-                if qtype == RRType::ANY && msg.num_authorities() > 0 {
+                if tiebreak && qtype == RRType::ANY && msg.num_authorities() > 0 {
                     if let Some(probe) = dns_registry.probing.get_mut(q_name) {
-                        probe.tiebreaking(&msg, q_name);
+                        probe.tiebreaking(msg, q_name);
                     }
                 }
 
@@ -3953,7 +3986,7 @@ impl Zeroconf {
                         question,
                         dns_registry,
                         &mut out,
-                        &msg,
+                        msg,
                     );
                 }
 
@@ -3987,7 +4020,7 @@ impl Zeroconf {
 
                 add_answer_of_service(
                     &mut out,
-                    &msg,
+                    msg,
                     question.entry_name(),
                     service,
                     qtype,
@@ -3997,28 +4030,7 @@ impl Zeroconf {
             }
         }
 
-        // Defer PTR responses (RFC 6762 §6).
-        if delayed && out.answers_count() > 0 {
-            out.set_id(msg.id());
-            self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
-            let delay =
-                fastrand::u64(SHARED_RESPONSE_DELAY_MIN_MILLIS..SHARED_RESPONSE_DELAY_MAX_MILLIS);
-            let next_time = Instant::now() + Duration::from_millis(delay);
-            self.delayed_responses.push(DelayedResponse {
-                next_time,
-                out,
-                if_index,
-                is_ipv4,
-            });
-            self.add_timer(next_time);
-            return;
-        }
-
-        if out.answers_count() > 0 {
-            self.send_response(&mut out, &msg, if_index, querier_addr);
-        }
-
-        self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
+        (out, delayed)
     }
 
     fn is_legacy_querier(&self, addr: SocketAddr) -> bool {
@@ -4110,21 +4122,21 @@ impl Zeroconf {
         }
     }
 
-    /// Multicasts a PTR query response that was deferred per RFC 6762 §6.
-    ///
-    /// Re-resolves the socket and interface from `if_index`, so it is safe to
-    /// call from the timer loop after the borrows taken while building the
-    /// response are gone. The original querier is no longer known, so the
-    /// response is always a plain multicast (no unicast destination, no
-    /// source-address preference); the §6 once-per-second multicast rate limit
-    /// still applies.
+    /// Rebuilds a deferred PTR response from current registrations and
+    /// multicasts it subject to the usual RFC 6762 §6 rate limit.
     fn send_delayed_response(&mut self, resp: DelayedResponse) {
         let DelayedResponse {
-            mut out,
+            query,
+            querier_addr,
             if_index,
             is_ipv4,
             ..
         } = resp;
+        let (mut out, _) = self.build_query_response(&query, if_index, querier_addr, false);
+        if out.answers_count() == 0 {
+            return;
+        }
+        out.set_id(query.id());
 
         let sock_opt = if is_ipv4 {
             &self.ipv4_sock
@@ -6772,7 +6784,109 @@ mod tests {
         let query = DnsIncoming::new(packet, interface).unwrap();
         daemon.handle_query(query, index, (address, daemon.port).into());
         assert_eq!(daemon.delayed_responses.len(), 1);
-        assert_eq!(daemon.delayed_responses[0].out.answers_count(), 1);
+        assert_eq!(
+            daemon.delayed_responses[0].query.questions()[0].entry_type(),
+            RRType::PTR
+        );
+    }
+
+    #[test]
+    fn test_delayed_ptr_reply_excludes_unregistered_service() {
+        check_delayed_ptr_reply_after_unregister(Some("remaining"));
+    }
+
+    #[test]
+    fn test_delayed_ptr_reply_is_skipped_after_last_service_unregisters() {
+        check_delayed_ptr_reply_after_unregister(None);
+    }
+
+    fn check_delayed_ptr_reply_after_unregister(remaining: Option<&str>) {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let mut daemon = new_test_zeroconf();
+        let address = Ipv4Addr::LOCALHOST;
+        let index = daemon
+            .my_intfs
+            .values()
+            .find(|intf| {
+                intf.addrs
+                    .iter()
+                    .any(|addr| addr.ip() == IpAddr::V4(address))
+            })
+            .unwrap()
+            .index;
+        let interface = InterfaceId {
+            name: "test".into(),
+            index,
+        };
+        let service_type = "_ptr-withdraw._udp.local.";
+        for instance in std::iter::once("withdrawn").chain(remaining) {
+            let mut service = ServiceInfo::new(
+                service_type,
+                instance,
+                "ptr-withdraw.local.",
+                IpAddr::V4(address),
+                8080,
+                None,
+            )
+            .unwrap();
+            service.set_status(index, ServiceStatus::Announced);
+            daemon
+                .my_services
+                .insert(service.get_fullname().to_lowercase(), service);
+        }
+
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question(service_type, RRType::PTR);
+        let packet = query.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        let query = DnsIncoming::new(packet, interface.clone()).unwrap();
+        daemon.handle_query(query, index, (address, daemon.port).into());
+        assert_eq!(daemon.delayed_responses.len(), 1);
+
+        let (sender, receiver) = flume::bounded(1);
+        daemon.exec_command_unregister(false, format!("withdrawn.{service_type}"), sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::UnregisterStatus::OK)
+        ));
+
+        // Join after unregister so this socket observes the deferred reply.
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        socket.set_reuse_address(true).unwrap();
+        #[cfg(unix)]
+        socket.set_reuse_port(true).unwrap();
+        socket
+            .bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, daemon.port).into())
+            .unwrap();
+        socket.join_multicast_v4(&GROUP_ADDR_V4, &address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let socket: UdpSocket = socket.into();
+
+        let pending = daemon.delayed_responses.pop().unwrap();
+        daemon.send_delayed_response(pending);
+        let mut buffer = [0; MAX_PKT_DEFAULT];
+        let Some(remaining) = remaining else {
+            assert!(
+                matches!(socket.recv_from(&mut buffer), Err(err)
+                    if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+                "unexpected multicast reply after the last service unregistered"
+            );
+            return;
+        };
+        let (size, _) = socket
+            .recv_from(&mut buffer)
+            .expect("receive deferred PTR reply");
+        let reply = DnsIncoming::new(buffer[..size].to_vec(), interface).unwrap();
+        let mut aliases: Vec<_> = reply
+            .answers()
+            .iter()
+            .filter_map(|rr| rr.any().downcast_ref::<DnsPointer>())
+            .map(|ptr| ptr.alias())
+            .collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, [format!("{remaining}.{service_type}")]);
     }
 
     #[test]
