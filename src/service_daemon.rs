@@ -3957,7 +3957,7 @@ impl Zeroconf {
             let qtype = question.entry_type();
             let q_name = question.entry_name();
 
-            if qtype == RRType::PTR {
+            if qtype == RRType::PTR || qtype == RRType::ANY {
                 // PTR answers are shared records: defer the response unless this
                 // is a legacy-unicast (source port differs from ours) or probe-defense
                 // (records in the Authority Section) query.
@@ -3980,7 +3980,8 @@ impl Zeroconf {
                         }
                     }
                 }
-            } else {
+            }
+            if qtype != RRType::PTR {
                 // Simultaneous Probe Tiebreaking (RFC 6762 section 8.2)
                 if qtype == RRType::ANY && msg.num_authorities() > 0 {
                     if let Some(probe) = dns_registry.probing.get_mut(q_name) {
