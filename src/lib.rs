@@ -164,11 +164,29 @@ use log;
 #[cfg(not(feature = "logging"))]
 #[macro_use]
 mod log {
-    macro_rules! trace    ( ($($tt:tt)*) => {{}} );
-    macro_rules! debug    ( ($($tt:tt)*) => {{}} );
-    macro_rules! info     ( ($($tt:tt)*) => {{}} );
-    macro_rules! warn     ( ($($tt:tt)*) => {{}} );
-    macro_rules! error    ( ($($tt:tt)*) => {{}} );
+    // `format_args!` names every argument so values used only in log messages
+    // stay live when the `logging` feature is off. `if false` drops the work.
+    macro_rules! trace {
+        ($($tt:tt)*) => {
+            if false {
+                let _ = ::std::format_args!($($tt)*);
+            }
+        };
+    }
+    macro_rules! debug {
+        ($($tt:tt)*) => {
+            if false {
+                let _ = ::std::format_args!($($tt)*);
+            }
+        };
+    }
+    macro_rules! error {
+        ($($tt:tt)*) => {
+            if false {
+                let _ = ::std::format_args!($($tt)*);
+            }
+        };
+    }
 }
 
 mod dns_cache;
@@ -184,12 +202,14 @@ pub mod fuzz_api;
 pub use dns_parser::{InterfaceId, RRType, ScopedIp, ScopedIpV4, ScopedIpV6, MAX_PKT_DEFAULT};
 pub use error::{Error, Result};
 pub use service_daemon::{
-    DaemonEvent, DaemonStatus, DnsNameChange, HostnameResolutionEvent, IfKind, IfPredicate,
-    Metrics, ServiceDaemon, ServiceEvent, UnregisterStatus, IP_CHECK_INTERVAL_IN_SECS_DEFAULT,
-    MDNS_PORT, SERVICE_NAME_LEN_MAX_DEFAULT, VERIFY_TIMEOUT_DEFAULT,
+    DaemonEvent, DaemonStatus, DnsNameChange, EnabledIntf, HostnameResolutionEvent, IfKind,
+    IfPredicate, Membership, Metrics, RunningState, ServiceDaemon, ServiceEvent, SocketState,
+    UnregisterStatus, IP_CHECK_INTERVAL_IN_SECS_DEFAULT, MDNS_PORT, SERVICE_NAME_LEN_MAX_DEFAULT,
+    VERIFY_TIMEOUT_DEFAULT,
 };
 pub use service_info::{
-    AsIpAddrs, IntoTxtProperties, ResolvedService, ServiceInfo, TxtProperties, TxtProperty,
+    instance_name_unescaped, AsIpAddrs, IntoTxtProperties, ResolvedService, ServiceInfo,
+    TxtProperties, TxtProperty,
 };
 
 /// A handler to receive messages from [ServiceDaemon]. Re-export from `flume` crate.

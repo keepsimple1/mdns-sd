@@ -1,7 +1,8 @@
 use if_addrs::{IfAddr, Interface};
 use mdns_sd::{
-    DaemonEvent, DaemonStatus, HostnameResolutionEvent, IfKind, InterfaceId, IntoTxtProperties,
-    RRType, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperty, UnregisterStatus,
+    instance_name_unescaped, DaemonEvent, DaemonStatus, HostnameResolutionEvent, IfKind,
+    InterfaceId, IntoTxtProperties, RRType, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo,
+    TxtProperty, UnregisterStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -50,7 +51,7 @@ fn integration_success() {
     let my_addrs_count = my_ifaddrs.len();
     println!("My IP {} addr(s):", my_ifaddrs.len());
     for item in my_ifaddrs.iter() {
-        println!("{}", &item);
+        println!("{}", item);
     }
 
     let host_name = "INTEGRATION_host.local.";
@@ -82,10 +83,10 @@ fn integration_success() {
     while let Ok(event) = browse_chan.recv_timeout(timeout) {
         match event {
             ServiceEvent::SearchStarted(ty_domain) => {
-                println!("Search started for {}", &ty_domain);
+                println!("Search started for {}", ty_domain);
             }
             ServiceEvent::ServiceFound(_ty_domain, fullname) => {
-                println!("Found a new service: {}", &fullname);
+                println!("Found a new service: {}", fullname);
             }
             ServiceEvent::ServiceResolved(info) => {
                 let addrs: HashSet<_> = info
@@ -148,17 +149,15 @@ fn integration_success() {
     while let Ok(event) = browse_chan.recv_timeout(timeout) {
         match event {
             ServiceEvent::ServiceRemoved(_ty_domain, fullname) => {
-                println!("Removed service: {}", &fullname);
+                println!("Removed service: {}", fullname);
                 if fullname.contains(&instance_name) {
                     remove_count += 1;
                 }
                 break;
             }
-            ServiceEvent::ServiceResolved(info) => {
-                if info.get_fullname() == fullname {
-                    println!("Received a resolved service event after unregister");
-                    resolved = true;
-                }
+            ServiceEvent::ServiceResolved(info) if info.get_fullname() == fullname => {
+                println!("Received a resolved service event after unregister");
+                resolved = true;
             }
             _ => {}
         }
@@ -177,7 +176,7 @@ fn integration_success() {
 
     while let Ok(event) = browse_chan.recv_timeout(timeout) {
         if let ServiceEvent::SearchStopped(ty) = event {
-            println!("Search stopped for {}", &ty);
+            println!("Search stopped for {}", ty);
             stopped_count += 1;
             break;
         }
@@ -188,7 +187,7 @@ fn integration_success() {
     // Verify metrics.
     let metrics_receiver = d.get_metrics().unwrap();
     let metrics = metrics_receiver.recv().unwrap();
-    println!("metrics: {:?}", &metrics);
+    println!("metrics: {:?}", metrics);
     assert_eq!(metrics["register"], 1);
     assert_eq!(metrics["unregister"], 1);
     assert!(metrics["register-resend"] >= 1);
@@ -229,7 +228,7 @@ fn integration_success() {
         match browse_chan.recv_timeout(timeout) {
             Ok(event) => match event {
                 ServiceEvent::ServiceFound(ty_domain, fullname) => {
-                    println!("Found a service of {}: {}", &ty_domain, &fullname);
+                    println!("Found a service of {}: {}", ty_domain, fullname);
                     // Among all services found, should have our 2nd service.
                     if fullname == service2_type {
                         break;
@@ -282,7 +281,7 @@ fn service_without_properties_with_alter_net_v4() {
     let fullname = my_service.get_fullname().to_string();
     d.register(my_service)
         .expect("Failed to register our service");
-    println!("Registered service with host_ip: {:?}", &host_ip);
+    println!("Registered service with host_ip: {:?}", host_ip);
 
     // Browse for a service
     let browse_chan = d.browse(ty_domain).unwrap();
@@ -295,7 +294,7 @@ fn service_without_properties_with_alter_net_v4() {
                 ServiceEvent::ServiceResolved(info) => {
                     println!(
                         "Resolved a service of {} addr(s): {:?}",
-                        &info.get_fullname(),
+                        info.get_fullname(),
                         info.get_addresses()
                     );
                     // match only our service and not v6 one
@@ -355,7 +354,7 @@ fn service_without_properties_with_alter_net_v6() {
     let fullname = my_service.get_fullname().to_string();
     d.register(my_service)
         .expect("Failed to register our service");
-    println!("Registered service with host_ip: {:?}", &host_ip);
+    println!("Registered service with host_ip: {:?}", host_ip);
 
     // Browse for a service
     let browse_chan = d.browse(ty_domain).unwrap();
@@ -368,7 +367,7 @@ fn service_without_properties_with_alter_net_v6() {
                 ServiceEvent::ServiceResolved(info) => {
                     println!(
                         "Resolved a service of {} addr(s): {:?}",
-                        &info.get_fullname(),
+                        info.get_fullname(),
                         info.get_addresses()
                     );
                     // match only our service and not v4 one
@@ -574,7 +573,7 @@ fn service_with_named_interface_only() {
                 resolved = true;
                 println!(
                     "Resolved a service of {} addr(s): {:?}",
-                    &info.get_fullname(),
+                    info.get_fullname(),
                     addrs
                 );
                 break;
@@ -595,7 +594,7 @@ fn service_with_named_interface_only() {
     let if_name = if_addrs[0].name.clone();
 
     // Enable the named interface.
-    println!("Enable interface with name {}", &if_name);
+    println!("Enable interface with name {}", if_name);
     d.enable_interface(&if_name).unwrap();
 
     // Browse again.
@@ -610,7 +609,7 @@ fn service_with_named_interface_only() {
                 resolved = true;
                 println!(
                     "Resolved a service of {} addr(s): {:?}",
-                    &info.get_fullname(),
+                    info.get_fullname(),
                     addrs
                 );
                 break;
@@ -666,7 +665,7 @@ fn service_with_ipv4_only() {
                 resolved = true;
                 println!(
                     "Resolved a service of {} addr(s): {:?}",
-                    &info.get_fullname(),
+                    info.get_fullname(),
                     addrs
                 );
                 assert!(!info.get_addresses().is_empty());
@@ -722,7 +721,7 @@ fn service_ipv6_link_local_only() {
                 resolved = true;
                 println!(
                     "Resolved a service of {} addr(s): {:?}",
-                    &info.get_fullname(),
+                    info.get_fullname(),
                     addrs
                 );
                 assert!(!info.get_addresses().is_empty());
@@ -796,7 +795,7 @@ fn test_disable_interface_cache() {
         if let ServiceEvent::ServiceResolved(info) = event {
             println!(
                 "Resolved a service of {} addr(s): {:?}",
-                &info.get_fullname(),
+                info.get_fullname(),
                 info.get_addresses()
             );
             resolved = true;
@@ -845,7 +844,7 @@ fn service_with_invalid_addr_v4() {
                 ServiceEvent::ServiceResolved(info) => {
                     println!(
                         "Resolved a service of {} addr(s): {:?}",
-                        &info.get_fullname(),
+                        info.get_fullname(),
                         info.get_addresses()
                     );
                     resolved = true;
@@ -902,7 +901,7 @@ fn service_with_invalid_addr_v6() {
                 ServiceEvent::ServiceResolved(info) => {
                     println!(
                         "Resolved a service of {} addr(s): {:?}",
-                        &info.get_fullname(),
+                        info.get_fullname(),
                         info.get_addresses()
                     );
                     resolved = true;
@@ -1034,7 +1033,7 @@ fn subtype() {
                     ServiceEvent::ServiceResolved(info) => {
                         println!(
                             "Resolved a service of {} subdomain {:?}",
-                            &info.get_fullname(),
+                            info.get_fullname(),
                             info.get_subtype()
                         );
                         assert_eq!(fullname.as_str(), info.get_fullname());
@@ -1151,7 +1150,7 @@ fn service_new_publish_after_browser() {
                 ServiceEvent::ServiceResolved(info) => {
                     println!(
                         "Resolved a service of {} addr(s): {:?} props: {:?}",
-                        &info.get_fullname(),
+                        info.get_fullname(),
                         info.get_addresses(),
                         info.get_properties()
                     );
@@ -1183,7 +1182,8 @@ fn my_ip_interfaces() -> Vec<Interface> {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| {
-            if i.is_loopback() || i.is_p2p() || is_apple_p2p_by_name(&i.name) {
+            // Skip operationally down interfaces, as the daemon does.
+            if !i.is_oper_up() || i.is_loopback() || i.is_p2p() || is_apple_p2p_by_name(&i.name) {
                 None
             } else {
                 match &i.addr {
@@ -1270,7 +1270,7 @@ fn test_shutdown() {
     // Check the status.
     let receiver = mdns.status().unwrap();
     let status = receiver.recv().unwrap();
-    assert!(matches!(status, DaemonStatus::Running));
+    assert!(matches!(status, DaemonStatus::Running(_)));
 
     // Shutdown the daemon immediately.
     let receiver = mdns.shutdown().unwrap();
@@ -1476,7 +1476,7 @@ fn test_cache_flush_record() {
         match event {
             ServiceEvent::ServiceResolved(info) => {
                 resolved = true;
-                timed_println(format!("Resolved a service of {}", &info.get_fullname()));
+                timed_println(format!("Resolved a service of {}", info.get_fullname()));
                 timed_println(format!("JLN service: {:?}", info));
                 break;
             }
@@ -1515,7 +1515,7 @@ fn test_cache_flush_record() {
 
     timed_println(format!(
         "Re-registered with updated IPv4 addr: {}",
-        &service_ip_addr
+        service_ip_addr
     ));
 
     // Wait for the new registration sent out and cache flushed.
@@ -1596,7 +1596,7 @@ fn test_cache_flush_remove_one_addr() {
         match event {
             ServiceEvent::ServiceResolved(info) => {
                 resolved = true;
-                println!("Resolved a service of {}", &info.get_fullname());
+                println!("Resolved a service of {}", info.get_fullname());
                 break;
             }
             e => {
@@ -1785,7 +1785,7 @@ fn test_known_answer_suppression() {
         match event {
             ServiceEvent::ServiceResolved(info) => {
                 resolved = true;
-                println!("Resolved a service of {}", &info.get_fullname());
+                println!("Resolved a service of {}", info.get_fullname());
                 break;
             }
             other => {
@@ -1802,7 +1802,7 @@ fn test_known_answer_suppression() {
     while let Ok(event) = browse_chan.recv_timeout(timeout) {
         if let ServiceEvent::ServiceResolved(info) = event {
             resolved = true;
-            println!("Resolved a service of {}", &info.get_fullname());
+            println!("Resolved a service of {}", info.get_fullname());
             break;
         }
     }
@@ -1814,7 +1814,7 @@ fn test_known_answer_suppression() {
     // Verify Known Answer Suppression happened.
     let metrics_receiver = mdns_server.get_metrics().unwrap();
     let metrics = metrics_receiver.recv().unwrap();
-    println!("metrics: {:?}", &metrics);
+    println!("metrics: {:?}", metrics);
     assert!(metrics["known-answer-suppression"] > 0);
 }
 
@@ -2103,20 +2103,24 @@ fn test_name_conflict_3() {
         .register(info3)
         .expect("failed to register service2");
 
+    // Wait for the instance (SRV) rename. The host (A) rename usually comes
+    // first, and browsing before the instance is renamed can see a duplicate.
     let server3_monitor = server3.monitor().unwrap();
     let timeout = Duration::from_secs(3);
-    name_changed = false;
+    let mut instance_renamed = false;
     while let Ok(event) = server3_monitor.recv_timeout(timeout) {
         match event {
             DaemonEvent::NameChange(change) => {
                 println!("server3 daemon event: {:?}", change);
-                name_changed = true;
-                break;
+                if change.rr_type == RRType::SRV {
+                    instance_renamed = true;
+                    break;
+                }
             }
             other => println!("server3 other event: {:?}", other),
         }
     }
-    assert!(name_changed);
+    assert!(instance_renamed);
 
     // Verify all services are resolved.
     let client = ServiceDaemon::new().expect("failed to create mdns client");
@@ -2492,7 +2496,7 @@ fn test_rfc6763_utf8_network_integration() {
         .enable_addr_auto();
 
     let fullname = my_service.get_fullname().to_string();
-    println!("Registered service fullname: {}", &fullname);
+    println!("Registered service fullname: {}", fullname);
 
     // Verify the fullname has proper escaping
     assert!(fullname.contains("Café\\.Service\\\\"));
@@ -2513,7 +2517,7 @@ fn test_rfc6763_utf8_network_integration() {
                 println!("Resolved service: {}", resolved_fullname);
 
                 // Compare by checking if the resolved fullname contains our instance base
-                // and UTF-8 characters (network returns decoded names without escaping)
+                // and UTF-8 characters
                 if resolved_fullname.contains(&instance_base)
                     && resolved_fullname.contains("Café")
                     && resolved_fullname.contains('🌐')
@@ -2526,9 +2530,13 @@ fn test_rfc6763_utf8_network_integration() {
                     assert_eq!(info.get_port(), port);
                     assert!(!info.get_addresses().is_empty());
 
-                    // Verify UTF-8 characters are preserved
-                    assert!(resolved_fullname.contains("Café.Service"));
+                    // A name read from the network keeps its escapes, so it is exactly
+                    // the name that was registered, UTF-8 characters included.
+                    assert_eq!(resolved_fullname, fullname);
                     assert!(resolved_fullname.contains('🌐'));
+
+                    // The instance name comes back without the escapes.
+                    assert_eq!(instance_name_unescaped(resolved_fullname), instance_name);
                     break;
                 }
             }
@@ -2690,4 +2698,82 @@ fn test_goodbye_uses_conflict_resolved_name() {
     server1.shutdown().unwrap();
     server2.shutdown().unwrap();
     client.shutdown().unwrap();
+}
+
+/// Binds `port` on IPv6 only, without `SO_REUSEADDR`, so that the daemon cannot
+/// bind its IPv6 socket there. Port 0 picks a free port.
+///
+/// Returns `None` if the host has no IPv6.
+#[cfg(not(windows))]
+fn hold_ipv6_port(port: u16) -> Option<socket2::Socket> {
+    use socket2::{Domain, Socket, Type};
+
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, None).ok()?;
+    sock.set_only_v6(true).ok()?;
+    let addr = std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    sock.bind(&addr.into()).ok()?;
+    Some(sock)
+}
+
+#[test]
+#[cfg(not(windows))] // Windows lets `SO_REUSEADDR` take over a held port.
+fn test_running_state_reports_failed_socket() {
+    // Hold a port on IPv6 only, so the daemon binds IPv4 but not IPv6. Without
+    // IPv6 on the host, its IPv6 socket fails anyway.
+    let ipv6_holder = hold_ipv6_port(0);
+    let port = match &ipv6_holder {
+        Some(sock) => sock.local_addr().unwrap().as_socket().unwrap().port(),
+        None => std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+    };
+
+    let daemon = ServiceDaemon::new_with_port(port).expect("IPv4 alone is enough to run");
+    let status = daemon.status().unwrap().recv().unwrap();
+    let DaemonStatus::Running(state) = status else {
+        panic!("unexpected status: {:?}", status);
+    };
+
+    assert!(state.ipv4_socket().is_bound());
+    assert_eq!(state.ipv4_socket().bind_error(), None);
+    assert!(!state.ipv6_socket().is_bound());
+    assert!(
+        state.ipv6_socket().bind_error().is_some(),
+        "a failed socket must come with its error"
+    );
+
+    // Without the IPv6 socket, no IPv6 join is tried. Loopback is always there
+    // to join on IPv4.
+    let intfs = state.enabled_intfs();
+    assert!(
+        intfs.iter().all(|intf| intf.ipv6().is_none()),
+        "no IPv6 membership without the IPv6 socket: {:?}",
+        intfs
+    );
+    assert!(
+        intfs
+            .iter()
+            .any(|intf| intf.ipv4().is_some_and(|m| m.is_joined())),
+        "at least loopback joins on IPv4: {:?}",
+        intfs
+    );
+
+    daemon.shutdown().unwrap();
+}
+
+#[test]
+#[cfg(not(windows))] // Windows lets `SO_REUSEADDR` take over a held port.
+fn test_new_fails_without_any_socket() {
+    // Hold the port on both IP versions, without `SO_REUSEADDR`.
+    let ipv4_holder = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = ipv4_holder.local_addr().unwrap().port();
+    let _ipv6_holder = hold_ipv6_port(port);
+
+    let result = ServiceDaemon::new_with_port(port);
+    assert!(
+        result.is_err(),
+        "a daemon without any multicast socket must not start"
+    );
 }

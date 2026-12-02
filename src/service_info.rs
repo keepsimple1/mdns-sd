@@ -3,7 +3,9 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, trace};
 use crate::{
-    dns_parser::{DnsIncoming, DnsOutgoing, DnsRecordBox, DnsRecordExt, DnsSrv, RRType, ScopedIp},
+    dns_parser::{
+        DnsAddress, DnsIncoming, DnsOutgoing, DnsRecordBox, DnsRecordExt, DnsSrv, RRType, ScopedIp,
+    },
     Error, IfKind, InterfaceId, Result,
 };
 use if_addrs::{IfAddr, Interface};
@@ -99,6 +101,56 @@ fn escape_instance_name(name: &str) -> String {
     result
 }
 
+/// Returns the instance name from a service instance `fullname`, with its escapes removed.
+///
+/// A fullname is `<instance>.<service type>.<domain>`, where a dot or backslash inside the
+/// instance name is escaped as `\.` or `\\` (RFC 6763 section 4.3). This function
+/// returns the first label of `fullname` unescaped, i.e. the name that was given to
+/// [`ServiceInfo::new`]. Use it with the fullname in [`ServiceEvent::ServiceFound`],
+/// [`ServiceEvent::ServiceRemoved`] or [`ResolvedService`] to show a readable name.
+/// Pass the fullname itself, not this name, to the APIs that take a fullname.
+///
+/// This function does not check that `fullname` is a valid fullname. It returns the
+/// part before the first unescaped dot, unescaped. If there is no unescaped dot, it
+/// returns the whole string unescaped.
+///
+/// # Example
+///
+/// ```
+/// use mdns_sd::instance_name_unescaped;
+///
+/// let fullname = r"L\.A\.R\.A Hub._lara._tcp.local.";
+/// assert_eq!(instance_name_unescaped(fullname), "L.A.R.A Hub");
+///
+/// let fullname = "my-service._http._tcp.local.";
+/// assert_eq!(instance_name_unescaped(fullname), "my-service");
+/// ```
+///
+/// [`ServiceEvent::ServiceFound`]: crate::ServiceEvent::ServiceFound
+/// [`ServiceEvent::ServiceRemoved`]: crate::ServiceEvent::ServiceRemoved
+pub fn instance_name_unescaped(fullname: &str) -> String {
+    let mut name = String::with_capacity(fullname.len());
+    let mut chars = fullname.chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.clone().next() {
+                Some(next @ ('.' | '\\')) => {
+                    chars.next();
+                    name.push(next);
+                }
+                // Not an escape we write: keep the backslash, like `write_name` does.
+                _ => name.push(ch),
+            },
+            // The first unescaped dot ends the instance name.
+            '.' => break,
+            _ => name.push(ch),
+        }
+    }
+
+    name
+}
+
 /// Complete info about a Service Instance.
 ///
 /// We can construct some PTR, one SRV and one TXT record from this info,
@@ -145,6 +197,14 @@ pub(crate) enum ServiceStatus {
 }
 
 impl ServiceInfo {
+    /// The shortest TTL, in seconds, that [`set_host_ttl`](Self::set_host_ttl) and
+    /// [`set_other_ttl`](Self::set_other_ttl) accept.
+    pub const MIN_TTL: u32 = 10;
+
+    /// The longest TTL, in seconds, that [`set_host_ttl`](Self::set_host_ttl) and
+    /// [`set_other_ttl`](Self::set_other_ttl) accept: 2^31 - 1, per RFC 2181 section 8.
+    pub const MAX_TTL: u32 = 0x7FFF_FFFF;
+
     /// Creates a new service info.
     ///
     /// `ty_domain` is the service type and the domain label, for example "_my-service._udp.local.".
@@ -482,15 +542,24 @@ impl ServiceInfo {
         self.sub_domain = Some(subtype);
     }
 
-    /// host_ttl is for SRV and address records
-    /// currently only used for testing.
-    pub(crate) fn _set_host_ttl(&mut self, ttl: u32) {
+    /// Sets the TTL of the SRV and address records, in seconds.
+    ///
+    /// `ttl` must be in the range [`MIN_TTL`](Self::MIN_TTL)`..=`[`MAX_TTL`](Self::MAX_TTL),
+    /// or an error is returned and the TTL is unchanged.
+    pub fn set_host_ttl(&mut self, ttl: u32) -> Result<()> {
+        check_ttl(ttl)?;
         self.host_ttl = ttl;
+        Ok(())
     }
 
-    /// other_ttl is for PTR and TXT records.
-    pub(crate) fn _set_other_ttl(&mut self, ttl: u32) {
+    /// Sets the TTL of the PTR and TXT records, in seconds.
+    ///
+    /// `ttl` must be in the range [`MIN_TTL`](Self::MIN_TTL)`..=`[`MAX_TTL`](Self::MAX_TTL),
+    /// or an error is returned and the TTL is unchanged.
+    pub fn set_other_ttl(&mut self, ttl: u32) -> Result<()> {
+        check_ttl(ttl)?;
         self.other_ttl = ttl;
+        Ok(())
     }
 
     pub(crate) fn set_status(&mut self, if_index: u32, status: ServiceStatus) {
@@ -825,7 +894,7 @@ impl fmt::Debug for TxtProperty {
         write!(
             f,
             "TxtProperty {{key: \"{}\", val: {}}}",
-            &self.key, &val_string,
+            self.key, val_string,
         )
     }
 }
@@ -1238,6 +1307,29 @@ impl DnsRegistry {
         }
     }
 
+    /// Returns true if an address record for `addr` under `name` is still
+    /// being probed, i.e. we cannot claim it yet.
+    pub(crate) fn is_address_probing(&self, name: &str, addr: &IpAddr) -> bool {
+        self.probing.get(name).is_some_and(|probe| {
+            probe.records.iter().any(|record| {
+                record
+                    .any()
+                    .downcast_ref::<DnsAddress>()
+                    .is_some_and(|a| a.ip() == *addr)
+            })
+        })
+    }
+
+    /// Returns true if a record of type `ty` under `name` is still being probed.
+    ///
+    /// Note: this ignores rdata. It is meant for SRV and TXT, where a name has
+    /// one record of the type.
+    pub(crate) fn is_type_probing(&self, name: &str, ty: RRType) -> bool {
+        self.probing
+            .get(name)
+            .is_some_and(|probe| probe.records.iter().any(|record| record.get_type() == ty))
+    }
+
     pub(crate) fn is_probing_done<T>(
         &mut self,
         answer: &T,
@@ -1296,6 +1388,9 @@ impl DnsRegistry {
     /// check all records in "probing" and "active":
     /// if the record is SRV, and hostname is set to original, remove it.
     /// and create a new SRV with "host" set to "new_name" and put into "probing".
+    ///
+    /// Returns true if a probe was (re)started at `probe_time`, i.e. the caller
+    /// needs a timer at `probe_time`.
     pub(crate) fn update_hostname(
         &mut self,
         original: &str,
@@ -1305,7 +1400,7 @@ impl DnsRegistry {
         let mut found_records = Vec::new();
         let mut new_timer_added = false;
 
-        for (_name, probe) in self.probing.iter_mut() {
+        for probe in self.probing.values_mut() {
             probe.records.retain(|record| {
                 if record.get_type() == RRType::SRV {
                     if let Some(srv) = record.any().downcast_ref::<DnsSrv>() {
@@ -1321,7 +1416,7 @@ impl DnsRegistry {
             });
         }
 
-        for (_name, records) in self.active.iter_mut() {
+        for records in self.active.values_mut() {
             records.retain(|record| {
                 if record.get_type() == RRType::SRV {
                     if let Some(srv) = record.any().downcast_ref::<DnsSrv>() {
@@ -1340,7 +1435,10 @@ impl DnsRegistry {
         for record in found_records {
             let probe = match self.probing.get_mut(record.get_name()) {
                 Some(p) => {
-                    p.start_time = probe_time; // restart this probe.
+                    // Restart this probe. `next_send` must be reset as well.
+                    p.start_time = probe_time;
+                    p.next_send = probe_time;
+                    new_timer_added = true;
                     p
                 }
                 None => {
@@ -1440,6 +1538,10 @@ pub struct ResolvedService {
     pub sub_ty_domain: Option<String>,
 
     /// Full name of the service. For example, "my-service._http._tcp.local."
+    ///
+    /// A dot or backslash in the instance name is escaped as `\.` or `\\`, for example
+    /// `L\.A\.R\.A Hub._lara._tcp.local.`. Use [`instance_name_unescaped`] to get a
+    /// readable instance name.
     pub fullname: String,
 
     /// Host name of the service. For example, "my-server1.local."
@@ -1470,6 +1572,11 @@ impl ResolvedService {
         &self.sub_ty_domain
     }
 
+    /// Returns the fullname of the service.
+    ///
+    /// A dot or backslash in the instance name is escaped as `\.` or `\\`, for example
+    /// `L\.A\.R\.A Hub._lara._tcp.local.`. Use [`instance_name_unescaped`] to get a
+    /// readable instance name.
     #[inline]
     pub fn get_fullname(&self) -> &str {
         &self.fullname
@@ -1519,12 +1626,32 @@ impl ResolvedService {
     }
 }
 
+fn check_ttl(ttl: u32) -> Result<()> {
+    if ttl < ServiceInfo::MIN_TTL {
+        return Err(Error::Msg(format!(
+            "ttl {ttl} is too small, must be at least {}",
+            ServiceInfo::MIN_TTL
+        )));
+    }
+    if ttl > ServiceInfo::MAX_TTL {
+        return Err(Error::Msg(format!(
+            "ttl {ttl} is too big, must be at most {}",
+            ServiceInfo::MAX_TTL
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_txt, encode_txt, u8_slice_to_hex, DnsRegistry, Instant, ServiceInfo, TxtProperty,
+        decode_txt, encode_txt, instance_name_unescaped, u8_slice_to_hex, DnsRegistry, Instant,
+        Probe, ServiceInfo, TxtProperty,
     };
-    use crate::dns_parser::{DnsOutgoing, DnsPointer, RRType, CLASS_IN, FLAGS_QR_RESPONSE};
+    use crate::dns_parser::{
+        DnsOutgoing, DnsPointer, DnsRecordExt, DnsSrv, RRType, CLASS_CACHE_FLUSH, CLASS_IN,
+        FLAGS_QR_RESPONSE,
+    };
     use crate::{IfKind, IfPredicate};
     use if_addrs::{IfAddr, IfOperStatus, Ifv4Addr, Ifv6Addr, Interface};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1665,6 +1792,46 @@ mod tests {
         assert_eq!(out.answers_count(), 1);
     }
 
+    /// The restart must reset `next_send` too: after a lost tiebreak it is a
+    /// second ahead, past `start_time + 750ms`, so the probe would otherwise
+    /// expire without ever sending the renamed SRV.
+    #[test]
+    fn test_update_hostname_restarts_probe_send() {
+        let mut registry = DnsRegistry::new();
+
+        let instance = "inst._test._tcp.local.";
+        let now = Instant::now();
+
+        let mut probe = Probe::new(now);
+        probe.insert_record(
+            DnsSrv::new(
+                instance,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                0,
+                0,
+                5200,
+                "host.local.".to_string(),
+            )
+            .boxed(),
+        );
+        // As if this probe just lost a tiebreak.
+        probe.start_time = now + Duration::from_millis(1000);
+        probe.next_send = now + Duration::from_millis(1000);
+        registry.probing.insert(instance.to_string(), probe);
+
+        let probe_time = now + Duration::from_millis(100);
+        assert!(registry.update_hostname("host.local.", "host-2.local.", probe_time));
+
+        let probe = &registry.probing[instance];
+        assert_eq!(probe.start_time, probe_time);
+        assert_eq!(probe.next_send, probe_time);
+        assert!(!probe.expired(probe.next_send));
+
+        let srv = probe.records[0].any().downcast_ref::<DnsSrv>().unwrap();
+        assert_eq!(srv.host(), "host-2.local.");
+    }
+
     #[test]
     fn test_txt_encode_decode() {
         let properties = [
@@ -1735,6 +1902,28 @@ mod tests {
         assert_eq!(encoded.len(), 255 + property_count);
         let decoded = decode_txt(&encoded);
         assert_eq!(properties.to_vec(), decoded);
+    }
+
+    #[test]
+    fn test_set_ttl_range() {
+        let mut info =
+            ServiceInfo::new("_test._tcp.local.", "test", "host", "", 1234, None).unwrap();
+        let (host, other) = (info.get_host_ttl(), info.get_other_ttl());
+        for ttl in [
+            0,
+            ServiceInfo::MIN_TTL - 1,
+            ServiceInfo::MAX_TTL + 1,
+            u32::MAX,
+        ] {
+            assert!(info.set_host_ttl(ttl).is_err());
+            assert!(info.set_other_ttl(ttl).is_err());
+        }
+        assert_eq!((info.get_host_ttl(), info.get_other_ttl()), (host, other));
+        for ttl in [ServiceInfo::MIN_TTL, ServiceInfo::MAX_TTL] {
+            info.set_host_ttl(ttl).unwrap();
+            info.set_other_ttl(ttl).unwrap();
+            assert_eq!((info.get_host_ttl(), info.get_other_ttl()), (ttl, ttl));
+        }
     }
 
     #[test]
@@ -1816,7 +2005,7 @@ mod tests {
             key: "key1".to_string(),
             val: Some("val1".to_string().into()),
         };
-        let prop_1_debug = format!("{:?}", &prop_1);
+        let prop_1_debug = format!("{:?}", prop_1);
         assert_eq!(
             prop_1_debug,
             "TxtProperty {key: \"key1\", val: Some(\"val1\")}"
@@ -1827,7 +2016,7 @@ mod tests {
             key: "key2".to_string(),
             val: Some(vec![150u8, 151u8, 152u8]),
         };
-        let prop_2_debug = format!("{:?}", &prop_2);
+        let prop_2_debug = format!("{:?}", prop_2);
         assert_eq!(
             prop_2_debug,
             "TxtProperty {key: \"key2\", val: Some(0x969798)}"
@@ -2048,6 +2237,73 @@ mod tests {
         let set_new: HashSet<ScopedIp> = HashSet::from([ScopedIp::V4(scoped_v4_two_intfs)]);
 
         assert_ne!(set_old, set_new);
+    }
+
+    #[test]
+    fn test_instance_name_unescaped() {
+        // Plain names.
+        assert_eq!(
+            instance_name_unescaped("my-service._http._tcp.local."),
+            "my-service"
+        );
+        assert_eq!(
+            instance_name_unescaped("my-service._http._tcp.local"),
+            "my-service"
+        );
+
+        // Escaped dots and backslashes are unescaped.
+        assert_eq!(
+            instance_name_unescaped(r"L\.A\.R\.A Hub._lara._tcp.local."),
+            "L.A.R.A Hub"
+        );
+        assert_eq!(
+            instance_name_unescaped(r"back\\slash._http._tcp.local."),
+            r"back\slash"
+        );
+        // An escaped backslash followed by a separator dot ends the label.
+        assert_eq!(
+            instance_name_unescaped(r"ends\\._http._tcp.local."),
+            r"ends\"
+        );
+        // A backslash that escapes nothing we write is kept.
+        assert_eq!(instance_name_unescaped(r"a\b._http._tcp.local."), r"a\b");
+
+        // UTF-8 is kept.
+        assert_eq!(
+            instance_name_unescaped("Café 🌐._http._tcp.local."),
+            "Café 🌐"
+        );
+
+        // Not a fullname: the part before the first unescaped dot, or the whole string.
+        assert_eq!(instance_name_unescaped(""), "");
+        assert_eq!(instance_name_unescaped("no-dot"), "no-dot");
+        assert_eq!(instance_name_unescaped("trailing."), "trailing");
+        assert_eq!(instance_name_unescaped(r"escaped\.only"), "escaped.only");
+        assert_eq!(instance_name_unescaped("._http._tcp.local."), "");
+    }
+
+    #[test]
+    fn test_instance_name_unescaped_round_trip() {
+        for name in [
+            "simple",
+            "L.A.R.A Hub",
+            r"a\b",
+            r"a\.b",
+            "ends.",
+            r"ends\",
+            "Café 🌐",
+        ] {
+            let info = ServiceInfo::new(
+                "_test._tcp.local.",
+                name,
+                "host.local.",
+                "192.168.0.1",
+                5353,
+                None,
+            )
+            .unwrap();
+            assert_eq!(instance_name_unescaped(info.get_fullname()), name, "{name}");
+        }
     }
 
     #[cfg(test)]
