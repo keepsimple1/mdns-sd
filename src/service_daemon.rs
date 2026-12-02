@@ -41,8 +41,8 @@ use crate::{
     },
     error::{e_fmt, Error, Result},
     service_info::{
-        valid_ip_on_intf, DnsRegistry, MyIntf, Probe, ServiceInfo, ServiceStatus,
-        MULTICAST_RATE_LIMIT_MILLIS,
+        is_unicast_link_local, valid_ip_on_intf, DnsRegistry, MyIntf, Probe, ServiceInfo,
+        ServiceStatus, MULTICAST_RATE_LIMIT_MILLIS,
     },
     Receiver, ResolvedService, TxtProperties,
 };
@@ -1028,9 +1028,8 @@ fn is_off_link_unicast(dst: &IpAddr, src: &IpAddr, intf_addrs: &HashSet<IfAddr>)
     if to_group {
         return false;
     }
-    // fe80::/10 is on-link by definition, whatever the interface's global prefixes.
     if let IpAddr::V6(src) = src {
-        if src.segments()[0] & 0xffc0 == 0xfe80 {
+        if is_unicast_link_local(src) {
             return false;
         }
     }
