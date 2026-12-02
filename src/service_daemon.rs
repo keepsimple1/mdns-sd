@@ -2864,12 +2864,29 @@ impl Zeroconf {
         }
     }
 
+    /// Sends goodbye packets (TTL 0) for `info` on `intf` via `sock`, and returns the
+    /// packet sent, or an empty vec if nothing was sent.
+    ///
+    /// Nothing is sent unless the service was announced on `intf`.
     fn unregister_service(
         &self,
         info: &ServiceInfo,
         intf: &MyIntf,
         sock: &PktInfoUdpSocket,
     ) -> Vec<u8> {
+        // A goodbye withdraws what we announced (RFC 6762 section 10.1). Until our
+        // probes finish, the names may belong to another responder, and peers would
+        // drop its records instead: the PTR is identical, and the cache-flush bit on
+        // SRV and TXT flushes the owner's records too.
+        if info.get_status(intf.index) != ServiceStatus::Announced {
+            debug!(
+                "unregister: skip goodbye for {} on {}: not announced",
+                info.get_fullname(),
+                intf.name
+            );
+            return vec![];
+        }
+
         let is_ipv4 = sock.domain() == Domain::IPV4;
 
         // Goodbye records must carry the names peers actually cached: if
@@ -6632,6 +6649,79 @@ mod tests {
                 "an excluded address must not leave the service waiting for nonexistent probes"
             );
         }
+    }
+
+    #[test]
+    fn test_no_goodbye_before_service_is_announced() {
+        use crate::service_info::ServiceStatus;
+
+        let (mut daemon, _receiver) = new_test_zeroconf_with_receiver();
+        let loopback = my_ip_interfaces(true)
+            .into_iter()
+            .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap();
+        let index = loopback.index.unwrap();
+        // Only loopback and a private port are used.
+        daemon.my_intfs.retain(|key, _| *key == index);
+        daemon.dns_registry_map.retain(|key, _| *key == index);
+
+        let register = |daemon: &mut super::Zeroconf, instance: &str| {
+            let mut service = ServiceInfo::new(
+                "_goodbye-test._tcp.local.",
+                instance,
+                "goodbye-test.local.",
+                "",
+                8080,
+                None,
+            )
+            .unwrap()
+            .enable_addr_auto();
+            service.set_interfaces(vec![IfKind::IPv4]);
+            let fullname = service.get_fullname().to_lowercase();
+            daemon.register_service(service);
+            assert_eq!(
+                daemon.my_services[&fullname].get_status(index),
+                ServiceStatus::Probing
+            );
+            fullname
+        };
+        let unregister = |daemon: &mut super::Zeroconf, fullname: &str| {
+            let (resp_s, resp_r) = flume::bounded(1);
+            daemon.retransmissions.clear();
+            daemon.exec_command_unregister(false, fullname.to_string(), resp_s);
+            assert!(matches!(resp_r.try_recv(), Ok(super::UnregisterStatus::OK)));
+            // A resend is scheduled for each goodbye that was sent.
+            !daemon.retransmissions.is_empty()
+        };
+
+        // Unregistered while still probing: the name may be another responder's.
+        let fullname = register(&mut daemon, "probing");
+        assert!(
+            !unregister(&mut daemon, &fullname),
+            "a service that was never announced must not send goodbyes"
+        );
+
+        // Unregistered after the announcement: goodbyes go out as before.
+        let fullname = register(&mut daemon, "announced");
+        for probe in daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .probing
+            .values_mut()
+        {
+            probe.start_time = Instant::now() - Duration::from_millis(1000);
+            probe.next_send = probe.start_time;
+        }
+        daemon.probing_handler();
+        assert_eq!(
+            daemon.my_services[&fullname].get_status(index),
+            ServiceStatus::Announced
+        );
+        assert!(
+            unregister(&mut daemon, &fullname),
+            "an announced service must send goodbyes"
+        );
     }
 
     #[test]
