@@ -4157,12 +4157,9 @@ impl Zeroconf {
 
     /// Multicasts a PTR query response that was deferred per RFC 6762 §6.
     ///
-    /// Re-resolves the socket and interface from `if_index`, so it is safe to
-    /// call from the timer loop after the borrows taken while building the
-    /// response are gone. The original querier is no longer known, so the
-    /// response is always a plain multicast (no unicast destination, no
-    /// source-address preference); the §6 once-per-second multicast rate limit
-    /// still applies.
+    /// The original querier is no longer known, so the response is always a plain multicast
+    /// (no unicast destination, no source-address preference); the §6 once-per-second multicast
+    /// rate limit still applies.
     fn send_delayed_response(&mut self, resp: DelayedResponse) {
         let DelayedResponse {
             mut out,
