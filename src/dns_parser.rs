@@ -2316,6 +2316,12 @@ impl DnsIncoming {
         self.num_authorities
     }
 
+    /// Whether this query is a probe: it carries the records it proposes
+    /// to claim in its Authority Section (RFC 6762 section 8.1).
+    pub(crate) fn is_probe(&self) -> bool {
+        self.num_authorities > 0
+    }
+
     pub fn num_questions(&self) -> u16 {
         self.num_questions
     }
