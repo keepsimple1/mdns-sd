@@ -42,7 +42,7 @@ use crate::{
     error::{e_fmt, Error, Result},
     service_info::{
         is_unicast_link_local, valid_ip_on_intf, DnsRegistry, MyIntf, Probe, ServiceInfo,
-        ServiceStatus, MULTICAST_RATE_LIMIT_MILLIS,
+        ServiceStatus, MULTICAST_RATE_LIMIT_MILLIS, PROBE_DEFENSE_RATE_LIMIT_MILLIS,
     },
     Receiver, ResolvedService, TxtProperties,
 };
@@ -3974,13 +3974,11 @@ impl Zeroconf {
             let qtype = question.entry_type();
             let q_name = question.entry_name();
 
-            if qtype == RRType::PTR {
-                // PTR answers are shared records: defer the response unless this
-                // is a legacy-unicast (source port differs from ours) or probe-defense
-                // (records in the Authority Section) query.
-                if !legacy_querier && msg.num_authorities() == 0 {
-                    delayed = true;
-                }
+            if qtype == RRType::PTR || qtype == RRType::ANY {
+                // A service type, subtype or the meta-query name only has PTR
+                // records, so an ANY question for it gets the same answers as a
+                // PTR question (RFC 6762 §6.5).
+                let answers_before = out.answers_count();
                 for service in self.my_services.values() {
                     if service.get_status(if_index) != ServiceStatus::Announced {
                         continue;
@@ -3997,9 +3995,19 @@ impl Zeroconf {
                         }
                     }
                 }
-            } else {
+
+                // PTR answers are shared records: defer the response unless this
+                // is a legacy-unicast or probe-defense query. Only when a PTR answer
+                // was added: an ANY question for a host or an instance name is
+                // answered below with unique records, which are sent at once.
+                if out.answers_count() > answers_before && !legacy_querier && !msg.is_probe() {
+                    delayed = true;
+                }
+            }
+
+            if qtype != RRType::PTR {
                 // Simultaneous Probe Tiebreaking (RFC 6762 section 8.2)
-                if qtype == RRType::ANY && msg.num_authorities() > 0 {
+                if qtype == RRType::ANY && msg.is_probe() {
                     if let Some(probe) = dns_registry.probing.get_mut(q_name) {
                         probe.tiebreaking(&msg, q_name);
                     }
@@ -4059,7 +4067,7 @@ impl Zeroconf {
             }
         }
 
-        // Defer PTR responses (RFC 6762 §6).
+        // Defer responses with shared (PTR) answers (RFC 6762 §6).
         if delayed && out.answers_count() > 0 {
             out.set_id(msg.id());
             self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
@@ -4139,16 +4147,23 @@ impl Zeroconf {
             }
             out.update_records_for_legacy_unicast();
             out.set_multicast(false);
-        } else if msg.num_authorities() == 0 {
+        } else if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
             // RFC 6762 §6: a record MUST NOT be multicast on an interface
-            // more than once per second. Two exceptions skip the limit here:
-            //   - Unicast responses (handled above).
-            //   - Answering probe queries: a probe carries the proposed
-            //     records in its Authority Section, and we MUST defend our
-            //     records immediately so the prober detects the conflict.
-            if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
-                dns_registry.apply_multicast_rate_limit(out, Instant::now(), is_ipv4);
-            }
+            // more than once per second. Unicast responses (handled above)
+            // are exempt. Answers to probe queries (proposed records in the
+            // Authority Section) use a shorter 250 ms window instead, so the
+            // prober sees the conflict quickly.
+            let window_millis = if msg.is_probe() {
+                PROBE_DEFENSE_RATE_LIMIT_MILLIS
+            } else {
+                MULTICAST_RATE_LIMIT_MILLIS
+            };
+            dns_registry.apply_multicast_rate_limit(
+                out,
+                Instant::now(),
+                is_ipv4,
+                Duration::from_millis(window_millis),
+            );
         }
 
         if out.answers_count() > 0 {
@@ -4172,14 +4187,11 @@ impl Zeroconf {
         }
     }
 
-    /// Multicasts a PTR query response that was deferred per RFC 6762 §6.
+    /// Multicasts a response with shared (PTR) answers that was deferred per RFC 6762 §6.
     ///
-    /// Re-resolves the socket and interface from `if_index`, so it is safe to
-    /// call from the timer loop after the borrows taken while building the
-    /// response are gone. The original querier is no longer known, so the
-    /// response is always a plain multicast (no unicast destination, no
-    /// source-address preference); the §6 once-per-second multicast rate limit
-    /// still applies.
+    /// The original querier is no longer known, so the response is always a plain multicast
+    /// (no unicast destination, no source-address preference); the §6 once-per-second multicast
+    /// rate limit still applies.
     fn send_delayed_response(&mut self, resp: DelayedResponse) {
         let DelayedResponse {
             mut out,
@@ -4199,7 +4211,12 @@ impl Zeroconf {
         };
 
         if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
-            dns_registry.apply_multicast_rate_limit(&mut out, Instant::now(), is_ipv4);
+            dns_registry.apply_multicast_rate_limit(
+                &mut out,
+                Instant::now(),
+                is_ipv4,
+                Duration::from_millis(MULTICAST_RATE_LIMIT_MILLIS),
+            );
         }
         if out.answers_count() == 0 {
             return;
@@ -5727,7 +5744,12 @@ fn announce_service_on_intf(
     if let Some(mut out) = prepare_announce(info, intf, dns_registry, is_ipv4) {
         // RFC 6762 §6: a record MUST NOT be multicast on an interface more than
         // once per second. Announcements are unsolicited multicast responses.
-        dns_registry.apply_multicast_rate_limit(&mut out, Instant::now(), is_ipv4);
+        dns_registry.apply_multicast_rate_limit(
+            &mut out,
+            Instant::now(),
+            is_ipv4,
+            Duration::from_millis(MULTICAST_RATE_LIMIT_MILLIS),
+        );
         if out.answers_count() > 0 {
             let _ = send_dns_outgoing(&out, intf, sock, port, None, None)?;
         }
@@ -6952,6 +6974,126 @@ mod tests {
         assert!(response.questions().is_empty());
         assert_eq!(response.answers()[0].get_record().get_ttl(), 120);
         assert!(response.answers()[0].get_record().is_unique());
+    }
+
+    /// RFC 6762 §6: a burst of probes for our hostname gets one defense; the
+    /// repeats within 250 ms are dropped rather than queued.
+    #[test]
+    fn test_repeated_probes_get_one_defense() {
+        let mut daemon = new_test_zeroconf();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let index = daemon
+            .my_intfs
+            .values()
+            .find(|intf| intf.addrs.iter().any(|addr| addr.ip() == address))
+            .unwrap()
+            .index;
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let mut service = ServiceInfo::new(
+            "_probe-defense._udp.local.",
+            "instance",
+            "probe-defense.local.",
+            address,
+            8080,
+            None,
+        )
+        .unwrap();
+        service.set_status(index, crate::service_info::ServiceStatus::Announced);
+        daemon
+            .my_services
+            .insert(service.get_fullname().to_lowercase(), service);
+
+        let mut probe = DnsOutgoing::new(FLAGS_QR_QUERY);
+        probe.add_question("probe-defense.local.", RRType::ANY);
+        probe.add_authority(
+            DnsAddress::new(
+                "probe-defense.local.",
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                interface.clone(),
+            )
+            .boxed(),
+        );
+        let packet = probe.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        for _ in 0..5 {
+            let probe = DnsIncoming::new(packet.clone(), interface.clone()).unwrap();
+            assert_eq!(probe.num_authorities(), 1);
+            daemon.handle_query(
+                probe,
+                index,
+                (address, daemon.port).into(),
+                IpAddr::V4(GROUP_ADDR_V4),
+            );
+        }
+
+        let respond = super::Counter::Respond.to_string();
+        assert_eq!(daemon.counters.get(&respond), Some(&1));
+        assert!(daemon.delayed_responses.is_empty());
+    }
+
+    /// RFC 6762 §6.5: an ANY question for a service type gets its PTR answer,
+    /// deferred like any shared answer (§6). ANY questions for a host or an
+    /// instance name get unique answers, which are still sent at once.
+    #[test]
+    fn test_any_query_answers() {
+        let mut daemon = new_test_zeroconf();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let index = daemon
+            .my_intfs
+            .values()
+            .find(|intf| intf.addrs.iter().any(|addr| addr.ip() == address))
+            .unwrap()
+            .index;
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let service_type = "_any-query._udp.local.";
+        let hostname = "any-query.local.";
+        let mut service =
+            ServiceInfo::new(service_type, "instance", hostname, address, 8080, None).unwrap();
+        service.set_status(index, crate::service_info::ServiceStatus::Announced);
+        let fullname = service.get_fullname().to_lowercase();
+        daemon.my_services.insert(fullname.clone(), service);
+
+        // Not a legacy querier: the source port is ours.
+        let ask_any = |daemon: &mut super::Zeroconf, name: &str| {
+            let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+            query.add_question(name, RRType::ANY);
+            let packet = query.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+            let msg = DnsIncoming::new(packet, interface.clone()).unwrap();
+            daemon.handle_query(
+                msg,
+                index,
+                (address, daemon.port).into(),
+                IpAddr::V4(GROUP_ADDR_V4),
+            );
+        };
+        let respond = super::Counter::Respond.to_string();
+
+        // Service type: one deferred PTR answer, nothing sent yet.
+        ask_any(&mut daemon, service_type);
+        assert_eq!(daemon.delayed_responses.len(), 1);
+        let answers = daemon.delayed_responses[0].out._answers();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].get_type(), RRType::PTR);
+        assert_eq!(answers[0].get_name(), service_type);
+        assert_eq!(daemon.counters.get(&respond), None);
+
+        // Host name: the address is sent at once, not deferred.
+        ask_any(&mut daemon, hostname);
+        assert_eq!(daemon.delayed_responses.len(), 1);
+        assert_eq!(daemon.counters.get(&respond), Some(&1));
+
+        // Instance name: SRV and TXT are sent at once, not deferred.
+        ask_any(&mut daemon, &fullname);
+        assert_eq!(daemon.delayed_responses.len(), 1);
+        assert_eq!(daemon.counters.get(&respond), Some(&2));
     }
 
     #[test]
