@@ -1280,6 +1280,9 @@ impl DnsRegistry {
     /// A record with the cache-flush bit replaces, in peers' caches, the older
     /// records of its name and type (RFC 6762 section 10.2), so those are
     /// replaced here too: e.g. a new SRV target replaces the old SRV.
+    ///
+    /// The service only owns the address records of the hostname its SRV
+    /// points to, so those of an earlier hostname are dropped as well.
     pub(crate) fn record_announced(
         &mut self,
         service: &str,
@@ -1308,6 +1311,16 @@ impl DnsRegistry {
                 set.push(record.clone());
             }
         }
+
+        let targets: HashSet<String> = set
+            .iter()
+            .filter_map(|record| record.any().downcast_ref::<DnsSrv>())
+            .map(|srv| srv.host().to_lowercase())
+            .collect();
+        set.retain(|record| {
+            !matches!(record.get_type(), RRType::A | RRType::AAAA)
+                || targets.contains(&record.get_name().to_lowercase())
+        });
     }
 
     /// Returns the records announced for `service` on this interface's IPv4

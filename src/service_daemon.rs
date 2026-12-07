@@ -2889,21 +2889,24 @@ impl Zeroconf {
         // i.e. the records we announced and still own, under the names they were
         // sent with.
         let fullname = info.get_fullname();
+        let hostname = dns_registry.resolve_name(info.get_hostname());
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         for record in dns_registry.announced(fullname, is_ipv4) {
-            // Address records belong to the host, and other services may still
-            // use them.
+            // Address records belong to the host. We no longer own those of a
+            // hostname the service moved away from, and other services may
+            // still use those of its current one.
             if matches!(record.get_type(), RRType::A | RRType::AAAA)
-                && self.is_hostname_used_by_others(
-                    dns_registry,
-                    intf,
-                    fullname,
-                    record.get_name(),
-                    is_ipv4,
-                )
+                && (!record.get_name().eq_ignore_ascii_case(hostname)
+                    || self.is_hostname_used_by_others(
+                        dns_registry,
+                        intf,
+                        fullname,
+                        hostname,
+                        is_ipv4,
+                    ))
             {
                 trace!(
-                    "unregister: keep {} {} for other services",
+                    "unregister: keep {} {}: not ours, or used by other services",
                     record.get_type(),
                     record.get_name()
                 );
@@ -6871,7 +6874,8 @@ mod tests {
     /// A hostname's address records stay while another service's announcement
     /// still points to it, even when no registered service uses the hostname
     /// any more. Here the other service was re-registered on a new hostname
-    /// that is still being probed.
+    /// that is still being probed. Once unregistered, it does not withdraw the
+    /// old hostname's address records either: they are no longer ours.
     #[test]
     fn test_goodbye_keeps_address_announced_by_others() {
         use crate::service_info::ServiceStatus;
@@ -6901,14 +6905,53 @@ mod tests {
             "B's announcement still uses the old hostname"
         );
 
-        // B withdraws what it announced: the old address and the SRV to it.
+        // B withdraws the SRV to the old hostname, but not its address: no
+        // registered service uses that hostname, so it is no longer ours.
+        let records = unregister_goodbyes(&mut daemon, index, &b);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::PTR, RRType::TXT, RRType::SRV]
+        );
+        assert!(records[2].2.contains(old_host));
+    }
+
+    /// Once a service is announced on a new hostname, the old hostname's
+    /// address records are no longer its own: the last service left on the old
+    /// hostname withdraws them, and the moved service only withdraws those of
+    /// its new hostname.
+    #[test]
+    fn test_goodbye_after_service_moves_hostname() {
+        use crate::service_info::ServiceStatus;
+
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let old_host = "move-old.local.";
+        let new_host = "move-new.local.";
+        let a = register_goodbye_test_service(&mut daemon, "a", old_host);
+        let b = register_goodbye_test_service(&mut daemon, "b", old_host);
+        finish_probes(&mut daemon, index);
+
+        assert_eq!(register_goodbye_test_service(&mut daemon, "b", new_host), b);
+        finish_probes(&mut daemon, index);
+        assert_eq!(
+            daemon.my_services[&b].get_status(index),
+            ServiceStatus::Announced
+        );
+
+        let records = unregister_goodbyes(&mut daemon, index, &a);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::A, RRType::PTR, RRType::TXT, RRType::SRV],
+            "A is the last service on the old hostname"
+        );
+        assert_eq!(records[0].1, old_host);
+
         let records = unregister_goodbyes(&mut daemon, index, &b);
         assert_eq!(
             goodbye_types(&records),
             vec![RRType::A, RRType::PTR, RRType::TXT, RRType::SRV]
         );
-        assert_eq!(records[0].1, old_host);
-        assert!(records[3].2.contains(old_host));
+        assert_eq!(records[0].1, new_host);
+        assert!(records[3].2.contains(new_host));
     }
 
     /// After a hostname conflict, a service unregistered while it probes again
