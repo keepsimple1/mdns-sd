@@ -3653,24 +3653,23 @@ impl Zeroconf {
 
             if is_address {
                 if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
-                    // check against possible multicast forwarding
-                    if answer_addr.interface_id.index != if_index {
+                    // A rival on this link has an address on this link. An
+                    // address outside the subnets of the receiving interface
+                    // came from another link: an mDNS reflector, multicast
+                    // forwarding, or our own record of another interface
+                    // copied over to this one (issue #560).
+                    if !addr_on_intf_link(my_intf, &answer_addr.ip()) {
                         debug!(
-                            "conflict handler: answer addr {:?} not in the subnet of intf {}",
-                            answer_addr, my_intf.name
+                            "conflict handler: answer addr {} not in the subnet of intf {}",
+                            answer_addr.ip(),
+                            my_intf.name
                         );
                         continue;
                     }
 
                     // RFC 6762 section 9: only a record with different rdata
                     // from another host is a conflict.
-                    if is_own_address(
-                        &self.my_services,
-                        my_intf,
-                        dns_registry,
-                        name,
-                        &answer_addr.ip(),
-                    ) {
+                    if is_own_address(&self.my_services, dns_registry, name, &answer_addr.ip()) {
                         debug!(
                             "conflict handler: answer addr {} for '{name}' is our own",
                             answer_addr.ip()
@@ -4899,15 +4898,18 @@ fn add_answer_of_service(
     }
 }
 
-/// Returns true if `addr` is one of our own addresses for `hostname` on `intf`,
-/// i.e. one of our services publishes it on `intf` for that hostname (original
-/// or renamed).
+/// Returns true if `addr` is one of our own addresses for `hostname`, i.e. one of
+/// our services publishes it for that hostname (original or renamed).
 ///
-/// Note: an address being on `intf` is not enough to call it ours. It might be an
-/// address that our services don't publish, that is a real conflict.
+/// The address may be published on any of our interfaces, not only the one that
+/// received it: a record of ours can reach another interface of ours, and it is
+/// still ours there (issue #560).
+///
+/// Note: an address being on one of our interfaces is not enough to call it
+/// ours. It might be an address that our services don't publish, that is a real
+/// conflict.
 fn is_own_address(
     services: &HashMap<String, ServiceInfo>,
-    intf: &MyIntf,
     dns_registry: &DnsRegistry,
     hostname: &str,
     addr: &IpAddr,
@@ -4917,12 +4919,22 @@ fn is_own_address(
         let current = dns_registry.resolve_name(original);
         let same_host =
             original.eq_ignore_ascii_case(hostname) || current.eq_ignore_ascii_case(hostname);
-        same_host
-            && match addr {
-                IpAddr::V4(_) => service.get_addrs_on_my_intf_v4(intf).contains(addr),
-                IpAddr::V6(_) => service.get_addrs_on_my_intf_v6(intf).contains(addr),
-            }
+        same_host && service.get_addresses().contains(addr)
     })
+}
+
+/// Returns false if `addr` cannot be on the link of `intf`: the interface has
+/// addresses of the same family, and `addr` is in none of their subnets.
+///
+/// If the interface has no address of that family, there is no subnet to check
+/// against, and `addr` is taken as on the link.
+fn addr_on_intf_link(intf: &MyIntf, addr: &IpAddr) -> bool {
+    let mut same_family = intf
+        .addrs
+        .iter()
+        .filter(|if_addr| if_addr.ip().is_ipv4() == addr.is_ipv4())
+        .peekable();
+    same_family.peek().is_none() || same_family.any(|if_addr| valid_ip_on_intf(addr, if_addr))
 }
 
 /// Answers a query for a hostname we own: A/AAAA (address records), SVCB/HTTPS
@@ -5999,12 +6011,12 @@ fn resolve_addr_to_index(if_kind: IfKind, interfaces: &[Interface]) -> IfKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_hostname_question, check_domain_suffix, check_instance_label_length,
-        check_service_name_length, hostname_change, ip_address_rr_type, is_off_link_unicast,
-        is_own_address, my_ip_interfaces, name_change, new_multicast_socket,
-        resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name, valid_ip_on_intf,
-        DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection, MyIntf, SendConfig,
-        ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6,
+        addr_on_intf_link, answer_hostname_question, check_domain_suffix,
+        check_instance_label_length, check_service_name_length, hostname_change,
+        ip_address_rr_type, is_off_link_unicast, is_own_address, my_ip_interfaces, name_change,
+        new_multicast_socket, resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name,
+        valid_ip_on_intf, DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection,
+        MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6,
         INITIAL_QUERY_DELAY_MAX_MILLIS, INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6,
         MAX_PKT_DEFAULT, MDNS_PORT, MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY,
         SHARED_RESPONSE_DELAY_MAX_MILLIS, SHARED_RESPONSE_DELAY_MIN_MILLIS,
@@ -8484,20 +8496,63 @@ mod tests {
         let intf_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let service_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
         let other_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
-        let (intf, services, registry) = renamed_host_fixture(&[service_addr]);
-        let own = |hostname: &str, addr: IpAddr| {
-            is_own_address(&services, &intf, &registry, hostname, &addr)
-        };
+        // Published on another interface, not on `intf`.
+        let other_intf_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let other_intf_addr_v6 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 5));
+        let (_intf, services, registry) =
+            renamed_host_fixture(&[service_addr, other_intf_addr, other_intf_addr_v6]);
+        let own =
+            |hostname: &str, addr: IpAddr| is_own_address(&services, &registry, hostname, &addr);
 
         // An address the service publishes, under the renamed and the
         // original hostname.
         assert!(own("rename545-2.local.", service_addr));
         assert!(own("RENAME545.local.", service_addr));
+        // Issue #560: an address the service publishes on another interface
+        // is ours too, wherever it is received.
+        assert!(own("rename545-2.local.", other_intf_addr));
+        assert!(own("rename545.local.", other_intf_addr_v6));
         // Not ours, not even an address of the interface itself: another
         // responder on this host can claim the hostname with it.
         assert!(!own("rename545-2.local.", intf_addr));
         assert!(!own("rename545-2.local.", other_addr));
         assert!(!own("other.local.", service_addr));
+        assert!(!own("other.local.", other_intf_addr));
+    }
+
+    #[test]
+    fn test_addr_on_intf_link() {
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let v6_link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 7));
+        let intf = |addrs: &[IfAddr]| MyIntf {
+            name: "dummy0".to_string(),
+            index: 1,
+            addrs: addrs.iter().cloned().collect(),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+
+        let v4_only = intf(&[test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10))]);
+        assert!(addr_on_intf_link(&v4_only, &v4(192, 168, 1, 99)));
+        // Issue #560: loopback records copied over to a LAN interface.
+        assert!(!addr_on_intf_link(&v4_only, &v4(127, 0, 0, 1)));
+        assert!(!addr_on_intf_link(&v4_only, &v4(10, 0, 0, 5)));
+        // No IPv6 subnet to check against.
+        assert!(addr_on_intf_link(&v4_only, &v6_link_local));
+
+        // Any of the subnets of the interface will do.
+        let dual = intf(&[
+            test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10)),
+            test_ifaddr_v4(Ipv4Addr::new(10, 0, 0, 1)),
+            test_ifaddr_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        ]);
+        assert!(addr_on_intf_link(&dual, &v4(10, 0, 0, 5)));
+        assert!(addr_on_intf_link(&dual, &v6_link_local));
+        assert!(!addr_on_intf_link(&dual, &v4(172, 16, 0, 1)));
+        assert!(!addr_on_intf_link(
+            &dual,
+            &IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+        ));
     }
 
     /// Adds `record` to the probe for its name in `registry`.
@@ -8800,6 +8855,66 @@ mod tests {
         // A peer still causes another rename.
         daemon.conflict_handler(&response("rename545-2.local.", peer), index);
         assert_eq!(current_hostname(&daemon), "rename545-3.local.");
+    }
+
+    /// Issue #560: an address record from another link, such as our own record
+    /// of another interface copied over, is not a conflict on this link.
+    #[test]
+    fn test_off_link_address_is_not_a_hostname_conflict() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let interface = InterfaceId {
+            name: "loopback-test".to_string(),
+            index,
+        };
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Published by us on another interface, and not on loopback.
+        let other_intf_addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        // Not ours, and not on the loopback link either.
+        let off_link_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+        let service = ServiceInfo::new(
+            "_conflict560._tcp.local.",
+            "instance",
+            "conflict560.local.",
+            &[addr, other_intf_addr][..],
+            8080,
+            None,
+        )
+        .unwrap();
+        daemon.register_service(service);
+
+        let response = |addr: IpAddr| -> DnsIncoming {
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_record(DnsAddress::new(
+                "conflict560.local.",
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                addr,
+                interface.clone(),
+            ));
+            let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            DnsIncoming::new(packets[0].clone(), interface.clone()).unwrap()
+        };
+        let current_hostname = |daemon: &super::Zeroconf| {
+            daemon.dns_registry_map[&index]
+                .resolve_name("conflict560.local.")
+                .to_string()
+        };
+
+        let registry = &daemon.dns_registry_map[&index];
+        assert!(registry.is_address_probing("conflict560.local.", &addr));
+        assert!(!registry.is_address_probing("conflict560.local.", &other_intf_addr));
+
+        daemon.conflict_handler(&response(other_intf_addr), index);
+        assert_eq!(current_hostname(&daemon), "conflict560.local.");
+
+        daemon.conflict_handler(&response(off_link_peer), index);
+        assert_eq!(current_hostname(&daemon), "conflict560.local.");
+
+        // A peer on the link is still a conflict.
+        daemon.conflict_handler(&response(peer), index);
+        assert_eq!(current_hostname(&daemon), "conflict560-2.local.");
     }
 
     /// Finishes all probes on `index` and wakes up the services waiting on them.
