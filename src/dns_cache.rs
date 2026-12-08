@@ -282,16 +282,21 @@ impl DnsCache {
             _ => return None,
         };
 
+        let src_intf = InterfaceId::from(intf);
+
         if incoming.get_cache_flush() {
-            apply_cache_flush(&incoming, record_vec, timers);
+            apply_cache_flush(&incoming, &src_intf, record_vec, timers);
         }
 
+        // SRV records are kept per interface, like address records, so a
+        // resolved service can tell which interfaces advertised it. Other
+        // record types still keep one entry per record whatever the interface.
+        let per_intf = incoming.get_type() == RRType::SRV;
+
         // update TTL for existing record or create a new record.
-        let (idx, updated) = match record_vec
-            .iter_mut()
-            .enumerate()
-            .find(|(_idx, r)| r.record.matches(incoming.as_ref()))
-        {
+        let (idx, updated) = match record_vec.iter_mut().enumerate().find(|(_idx, r)| {
+            r.record.matches(incoming.as_ref()) && (!per_intf || r.src_intf == src_intf)
+        }) {
             Some((i, r)) => {
                 // It is possible that this record was just updated in cache_flush
                 // processing. That's okay. We can still reset here.
@@ -301,7 +306,7 @@ impl DnsCache {
             None => {
                 let new_record = DnsRecordIntf {
                     record: incoming,
-                    src_intf: intf.into(),
+                    src_intf,
                 };
                 record_vec.insert(0, new_record); // A new record.
                 (0, true)
@@ -853,6 +858,7 @@ impl DnsCache {
 /// existing records of the same type and class per RFC 6762 Section 10.2.
 fn apply_cache_flush(
     incoming: &DnsRecordBox,
+    incoming_intf: &InterfaceId,
     existing_records: &mut [DnsRecordIntf],
     timers: &mut Vec<Instant>,
 ) {
@@ -884,6 +890,12 @@ fn apply_cache_flush(
                         should_flush = addr.interface_id.index == addr_b.interface_id.index;
                     }
                 }
+            }
+
+            // SRV records are kept per interface: a flush on one interface
+            // leaves the copies received on other interfaces alone.
+            if rtype == RRType::SRV {
+                should_flush = r.src_intf.index == incoming_intf.index;
             }
         }
 
@@ -921,10 +933,10 @@ mod tests {
 
     /// Two interfaces discover the same service instance. All record types are
     /// stored per name (ty_domain / instance / hostname) as the map key. For
-    /// PTR/SRV/TXT, `matches()` does not include interface_id, so a second
-    /// insert from another interface just resets the TTL — only one Vec entry
-    /// exists per logical record. For ADDR, `matches()` includes interface_id,
-    /// so each interface produces a separate Vec entry under the same hostname.
+    /// PTR/TXT, `matches()` does not include interface_id, so a second insert
+    /// from another interface just resets the TTL — only one Vec entry exists
+    /// per logical record. ADDR and SRV records are kept per interface, so each
+    /// interface produces a separate Vec entry under the same name.
     ///
     /// Setup: PTR, SRV, TXT come from intf_b. ADDR exists on both intf_a and
     /// intf_b (different IPs). Removing intf_a should leave PTR/SRV/TXT intact
@@ -1129,5 +1141,104 @@ mod tests {
         let ptr = &cache.get_ptr(ty_domain).unwrap()[0].record;
         assert_eq!(ptr.get_expire(), ptr_expire - slept);
         assert_eq!(ptr.get_record().get_refresh_time(), ptr_refresh - slept);
+    }
+
+    fn srv_intfs(cache: &DnsCache, instance: &str) -> Vec<u32> {
+        let mut intfs: Vec<u32> = cache
+            .get_srv(instance)
+            .into_iter()
+            .flatten()
+            .map(|r| r.src_intf.index)
+            .collect();
+        intfs.sort();
+        intfs
+    }
+
+    /// The same SRV record received on two interfaces is kept once for each,
+    /// and receiving it again on one of them only refreshes that copy.
+    #[test]
+    fn test_srv_kept_per_interface() {
+        let instance = "my-svc._http._tcp.local.";
+        let intf_a = make_intf("en0", 1);
+        let intf_b = make_intf("en1", 2);
+        let mut cache = DnsCache::new();
+        let mut timers = Vec::new();
+        let srv = || DnsSrv::new(instance, CLASS_IN, 120, 0, 0, 80, "h.local.".to_string());
+
+        cache.add_or_update(&intf_a, srv().boxed(), &mut timers, true);
+        cache.add_or_update(&intf_b, srv().boxed(), &mut timers, true);
+        let (_, updated) = cache
+            .add_or_update(&intf_a, srv().boxed(), &mut timers, true)
+            .unwrap();
+
+        assert!(!updated, "a repeat on intf_a must refresh, not add");
+        assert_eq!(srv_intfs(&cache, instance), vec![1, 2]);
+    }
+
+    /// Removing one interface keeps the SRV copy another interface received.
+    /// Before SRV records were kept per interface, the single copy carried the
+    /// interface it first arrived on, and its removal dropped the instance.
+    #[test]
+    fn test_srv_survives_removal_of_one_interface() {
+        let ty_domain = "_http._tcp.local.";
+        let instance = "my-svc._http._tcp.local.";
+        let intf_a = make_intf("en0", 1);
+        let intf_b = make_intf("en1", 2);
+        let mut cache = DnsCache::new();
+        let mut timers = Vec::new();
+        let srv = || DnsSrv::new(instance, CLASS_IN, 120, 0, 0, 80, "h.local.".to_string());
+
+        cache.add_or_update(
+            &intf_b,
+            DnsPointer::new(ty_domain, RRType::PTR, CLASS_IN, 4500, instance.to_string()).boxed(),
+            &mut timers,
+            true,
+        );
+        cache.add_or_update(&intf_a, srv().boxed(), &mut timers, true);
+        cache.add_or_update(&intf_b, srv().boxed(), &mut timers, true);
+
+        let result = cache.remove_records_on_intf(InterfaceId::from(&intf_a));
+
+        assert!(result.removed_instances.is_empty());
+        assert_eq!(srv_intfs(&cache, instance), vec![2]);
+    }
+
+    /// A cache-flush SRV record received on one interface flushes only the
+    /// SRV records received on that interface.
+    #[test]
+    fn test_srv_cache_flush_stays_on_its_interface() {
+        let instance = "my-svc._http._tcp.local.";
+        let intf_a = make_intf("en0", 1);
+        let intf_b = make_intf("en1", 2);
+        let mut cache = DnsCache::new();
+        let mut timers = Vec::new();
+        let srv =
+            |port, class| DnsSrv::new(instance, class, 120, 0, 0, port, "h.local.".to_string());
+
+        cache.add_or_update(&intf_a, srv(80, CLASS_IN).boxed(), &mut timers, true);
+        cache.add_or_update(&intf_b, srv(80, CLASS_IN).boxed(), &mut timers, true);
+        // Cache flush spares records created within the last second.
+        cache.age_records(Duration::from_secs(2));
+
+        let flush_class = CLASS_IN | crate::dns_parser::CLASS_CACHE_FLUSH;
+        cache.add_or_update(&intf_a, srv(81, flush_class).boxed(), &mut timers, true);
+
+        let soon = Instant::now() + Duration::from_secs(2);
+        let expiring: Vec<(u32, u16)> = cache
+            .get_srv(instance)
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let port = r.record.any().downcast_ref::<DnsSrv>().unwrap().port();
+                (r.src_intf.index, port, r.record.get_expire() < soon)
+            })
+            .filter(|(_, _, expiring)| *expiring)
+            .map(|(intf, port, _)| (intf, port))
+            .collect();
+        assert_eq!(
+            expiring,
+            vec![(1, 80)],
+            "only intf_a's old record is flushed"
+        );
     }
 }

@@ -595,6 +595,7 @@ impl ServiceInfo {
             port: self.port,
             addresses,
             txt_properties: self.txt_properties,
+            srv_interfaces: Vec::new(),
         }
     }
 
@@ -1568,6 +1569,18 @@ pub struct ResolvedService {
 
     /// Properties of the service, decoded from TXT record.
     pub txt_properties: TxtProperties,
+
+    /// Interfaces the SRV record behind `host` and `port` was received on,
+    /// ordered by interface index.
+    ///
+    /// `addresses` merges the address records of `host` from every interface,
+    /// so it can include addresses learned on an interface the SRV record never
+    /// arrived on. A caller that wants to use only addresses from the link that
+    /// advertised the service can keep those whose interface is in this list.
+    ///
+    /// Empty for a `ResolvedService` built from a `ServiceInfo`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub srv_interfaces: Vec<InterfaceId>,
 }
 
 impl ResolvedService {
@@ -2465,6 +2478,10 @@ mod tests {
                 port: 1234,
                 addresses,
                 txt_properties: TxtProperties::new(),
+                srv_interfaces: vec![crate::InterfaceId {
+                    name: "en0".to_owned(),
+                    index: 1,
+                }],
             };
 
             let json = serde_json::to_value(&service)?;
@@ -2484,6 +2501,7 @@ mod tests {
                 && service.port == other.port
                 && service.addresses == other.addresses
                 && service.txt_properties == other.txt_properties
+                && service.srv_interfaces == other.srv_interfaces
         }
     }
 }

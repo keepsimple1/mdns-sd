@@ -3344,6 +3344,7 @@ impl Zeroconf {
             port: 0,
             addresses: HashSet::new(),
             txt_properties: TxtProperties::new(),
+            srv_interfaces: Vec::new(),
         };
 
         // Be sure setting `subtype` if available even when querying for the parent domain.
@@ -3367,6 +3368,22 @@ impl Zeroconf {
                     resolved_service.port = dns_srv.port();
                 }
             }
+
+            // The cache keeps one SRV record per interface it arrived on.
+            // Report every interface that carries the SRV in use.
+            let mut srv_interfaces: Vec<InterfaceId> = records
+                .iter()
+                .filter(|r| !r.record.expires_soon(now))
+                .filter(|r| {
+                    r.record.any().downcast_ref::<DnsSrv>().is_some_and(|srv| {
+                        srv.host() == resolved_service.host && srv.port() == resolved_service.port
+                    })
+                })
+                .map(|r| r.src_intf.clone())
+                .collect();
+            srv_interfaces.sort_by_key(|id| id.index);
+            srv_interfaces.dedup();
+            resolved_service.srv_interfaces = srv_interfaces;
         }
 
         // resolve TXT record
@@ -9812,6 +9829,7 @@ mod tests {
                 port: 80,
                 addresses: HashSet::new(),
                 txt_properties: crate::TxtProperties::new(),
+                srv_interfaces: Vec::new(),
             })),
         );
         assert!(!zc.service_queriers.contains_key(ty));
@@ -10221,5 +10239,57 @@ mod tests {
             receiver_b.try_recv(),
             Ok(HostnameResolutionEvent::SearchStarted(_))
         ));
+    }
+
+    /// A resolved service reports the interfaces its SRV record arrived on, and
+    /// not those of an SRV record for another host or port that it does not use.
+    #[test]
+    fn test_resolved_service_reports_srv_interfaces() {
+        let mut daemon = new_test_zeroconf();
+        let ty_domain = "_srvif._udp.local.";
+        let instance = "svc._srvif._udp.local.";
+        let host = "svc-host.local.";
+        let intf = |name: &str, index| MyIntf {
+            name: name.to_string(),
+            index,
+            addrs: HashSet::new(),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+        let (a, b, c) = (intf("ifa", 7), intf("ifb", 3), intf("ifc", 5));
+        let mut timers = Vec::new();
+        let srv = |port| DnsSrv::new(instance, CLASS_IN, 120, 0, 0, port, host.to_string());
+
+        // An SRV record for the same instance at another port, on `c`. New
+        // records go to the front, so the port 4000 ones below are found first.
+        daemon
+            .cache
+            .add_or_update(&c, srv(4001).boxed(), &mut timers, true);
+        for i in [&a, &b] {
+            daemon
+                .cache
+                .add_or_update(i, srv(4000).boxed(), &mut timers, true);
+        }
+        daemon.cache.add_or_update(
+            &a,
+            DnsAddress::new(
+                host,
+                RRType::A,
+                CLASS_IN,
+                120,
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
+                InterfaceId::from(&a),
+            )
+            .boxed(),
+            &mut timers,
+            true,
+        );
+
+        let resolved = daemon
+            .resolve_service_from_cache(ty_domain, instance)
+            .unwrap();
+        assert_eq!(resolved.port, 4000);
+        let indexes: Vec<u32> = resolved.srv_interfaces.iter().map(|i| i.index).collect();
+        assert_eq!(indexes, vec![3, 7]);
     }
 }
