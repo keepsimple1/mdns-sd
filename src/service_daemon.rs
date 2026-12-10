@@ -41,8 +41,8 @@ use crate::{
     },
     error::{e_fmt, Error, Result},
     service_info::{
-        is_unicast_link_local, valid_ip_on_intf, DnsRegistry, MyIntf, Probe, ServiceInfo,
-        ServiceStatus, MULTICAST_RATE_LIMIT_MILLIS, PROBE_DEFENSE_RATE_LIMIT_MILLIS,
+        is_unicast_link_local, split_sub_domain, valid_ip_on_intf, DnsRegistry, MyIntf, Probe,
+        ServiceInfo, ServiceStatus, MULTICAST_RATE_LIMIT_MILLIS, PROBE_DEFENSE_RATE_LIMIT_MILLIS,
     },
     Receiver, ResolvedService, TxtProperties,
 };
@@ -3496,9 +3496,14 @@ impl Zeroconf {
         // If there are any PTR records in the answers, there should be
         // at least one PTR for us. Otherwise, the message is not for us.
         // If there are no PTR records at all, assume this message is for us.
+        // A subtype PTR (`_x._sub.<type>`) is for us when its service type
+        // is queried, even when it arrives without the service type's PTR.
         for answer in msg.answers() {
             if answer.get_type() == RRType::PTR {
-                if self.service_queriers.contains_key(answer.get_name()) {
+                let name = answer.get_name();
+                if self.service_queriers.contains_key(name)
+                    || self.service_queriers.contains_key(split_sub_domain(name).0)
+                {
                     is_for_us = true;
                     break; // OK to break: at least one PTR for us.
                 } else {
@@ -9946,6 +9951,45 @@ mod tests {
             ServiceEvent::SearchStarted(_) => {}
             e => panic!("expected SearchStarted first: {:?}", e),
         }
+    }
+
+    #[test]
+    fn test_lone_subtype_ptr_is_for_browsed_type() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_lone._tcp.local.";
+        let sub = "_printer._sub._lone._tcp.local.";
+        let instance = "i0._lone._tcp.local.";
+        let (sender, _receiver) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender);
+        let index = my_ip_interfaces(true)
+            .into_iter()
+            .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .index
+            .unwrap();
+        let interface_id = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+
+        // A subtype PTR without the service type's PTR in the same packet.
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        out.add_answer_record(DnsPointer::new(
+            sub,
+            RRType::PTR,
+            CLASS_IN,
+            120,
+            instance.to_string(),
+        ));
+        for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+            let msg = DnsIncoming::new(packet, interface_id.clone()).unwrap();
+            zc.handle_response(msg, index);
+        }
+
+        assert_eq!(
+            zc.cache.get_subtype(instance).map(String::as_str),
+            Some(sub)
+        );
     }
 
     #[test]
