@@ -47,6 +47,9 @@ fn main() {
                     info.host,
                     info.port,
                 );
+                if let Some(sub_ty_domain) = &info.sub_ty_domain {
+                    println!(" subtype: {sub_ty_domain}");
+                }
                 let mut found_ipv4 = false;
                 for addr in info.addresses.iter() {
                     println!(" Address: {addr}");
