@@ -639,6 +639,12 @@ impl DnsRecord {
         self.ttl = self.ttl.saturating_sub(elapsed.as_secs() as u32);
     }
 
+    /// Sets the TTL written on the wire to 0, for a goodbye we send
+    /// (RFC 6762 section 10.1).
+    pub(crate) fn zero_ttl(&mut self) {
+        self.ttl = 0;
+    }
+
     pub fn set_new_name(&mut self, new_name: String) {
         if new_name == self.entry.name {
             self.new_name = None;
@@ -1843,7 +1849,6 @@ impl DnsOutgoing {
         &self.questions
     }
 
-    /// For testing purposes only.
     pub(crate) fn _answers(&self) -> &[DnsRecordBox] {
         &self.answers
     }

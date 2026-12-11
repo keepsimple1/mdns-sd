@@ -4,7 +4,8 @@
 use crate::log::{debug, trace};
 use crate::{
     dns_parser::{
-        DnsAddress, DnsIncoming, DnsOutgoing, DnsRecordBox, DnsRecordExt, DnsSrv, RRType, ScopedIp,
+        DnsAddress, DnsIncoming, DnsOutgoing, DnsPointer, DnsRecordBox, DnsRecordExt, DnsSrv,
+        RRType, ScopedIp,
     },
     Error, IfKind, InterfaceId, Result,
 };
@@ -1211,7 +1212,7 @@ impl Probe {
     }
 }
 
-/// DNS records of all the registered services.
+/// DNS records of all the registered services (on one interface).
 pub(crate) struct DnsRegistry {
     /// keyed by the name of all related DNS records.
     /*
@@ -1248,6 +1249,15 @@ pub(crate) struct DnsRegistry {
 
     /// Same as [`Self::last_multicast_v4`] but for this interface's IPv6 group.
     pub(crate) last_multicast_v6: HashMap<String, Instant>,
+
+    /// The records announced on this interface's IPv4 group that peers may
+    /// still cache and that we still own, per service (keyed by the service's
+    /// lowercase original fullname). Each record is stored as sent, i.e. under
+    /// its name on the wire after any renames.
+    pub(crate) announced_v4: HashMap<String, Vec<DnsRecordBox>>,
+
+    /// Same as [`Self::announced_v4`] but for this interface's IPv6 group.
+    pub(crate) announced_v6: HashMap<String, Vec<DnsRecordBox>>,
 }
 
 impl DnsRegistry {
@@ -1259,6 +1269,108 @@ impl DnsRegistry {
             name_changes: HashMap::new(),
             last_multicast_v4: HashMap::new(),
             last_multicast_v6: HashMap::new(),
+            announced_v4: HashMap::new(),
+            announced_v6: HashMap::new(),
+        }
+    }
+
+    /// Remembers `records` as announced for `service` on this interface's
+    /// IPv4 (`is_ipv4`) or IPv6 group.
+    ///
+    /// A record with the cache-flush bit replaces, in peers' caches, the older
+    /// records of its name and type (RFC 6762 section 10.2), so those are
+    /// replaced here too: e.g. a new SRV target replaces the old SRV.
+    pub(crate) fn record_announced(
+        &mut self,
+        service: &str,
+        is_ipv4: bool,
+        records: &[DnsRecordBox],
+    ) {
+        let announced = if is_ipv4 {
+            &mut self.announced_v4
+        } else {
+            &mut self.announced_v6
+        };
+        let set = announced.entry(service.to_lowercase()).or_default();
+
+        let flushed: HashSet<(String, u16)> = records
+            .iter()
+            .filter(|record| record.get_cache_flush())
+            .map(|record| (record.get_name().to_lowercase(), record.get_type() as u16))
+            .collect();
+        set.retain(|record| {
+            !flushed.contains(&(record.get_name().to_lowercase(), record.get_type() as u16))
+        });
+
+        for record in records {
+            let key = rate_limit_key(record);
+            if !set.iter().any(|known| rate_limit_key(known) == key) {
+                set.push(record.clone());
+            }
+        }
+    }
+
+    /// Returns the records announced for `service` on this interface's IPv4
+    /// (`is_ipv4`) or IPv6 group, see [`Self::announced_v4`].
+    pub(crate) fn announced(&self, service: &str, is_ipv4: bool) -> &[DnsRecordBox] {
+        let announced = if is_ipv4 {
+            &self.announced_v4
+        } else {
+            &self.announced_v6
+        };
+        announced
+            .get(&service.to_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Returns true if a service other than `service` announced an address
+    /// record for `hostname` on this interface's IPv4 (`is_ipv4`) or IPv6 group.
+    pub(crate) fn is_hostname_announced_by_others(
+        &self,
+        service: &str,
+        hostname: &str,
+        is_ipv4: bool,
+    ) -> bool {
+        let announced = if is_ipv4 {
+            &self.announced_v4
+        } else {
+            &self.announced_v6
+        };
+        let service = service.to_lowercase();
+        announced
+            .iter()
+            .filter(|(name, _)| **name != service)
+            .flat_map(|(_, records)| records.iter())
+            .any(|record| {
+                matches!(record.get_type(), RRType::A | RRType::AAAA)
+                    && record.get_name().eq_ignore_ascii_case(hostname)
+            })
+    }
+
+    /// Forgets the announced records of `service`, e.g. once it is unregistered.
+    pub(crate) fn forget_announced_service(&mut self, service: &str) {
+        let service = service.to_lowercase();
+        self.announced_v4.remove(&service);
+        self.announced_v6.remove(&service);
+    }
+
+    /// Forgets every announced record under `name`, and every PTR pointing to
+    /// it, after a conflict gave `name` to another responder.
+    pub(crate) fn forget_announced_name(&mut self, name: &str) {
+        let is_lost = |record: &DnsRecordBox| {
+            record.get_name().eq_ignore_ascii_case(name)
+                || record
+                    .any()
+                    .downcast_ref::<DnsPointer>()
+                    .is_some_and(|ptr| ptr.alias().eq_ignore_ascii_case(name))
+        };
+        for records in self
+            .announced_v4
+            .values_mut()
+            .chain(self.announced_v6.values_mut())
+        {
+            records.retain(|record| !is_lost(record));
         }
     }
 
@@ -1504,9 +1616,10 @@ fn keep_after_rate_limit(
 }
 
 /// Builds the identity key for a record used by the RFC 6762 section 6
-/// multicast rate limit: name (case-insensitive) + type + rdata. TTL and the
-/// cache-flush bit are intentionally excluded, so the same logical record maps
-/// to a single key regardless of the TTL it is sent with.
+/// multicast rate limit and the announced records: name (case-insensitive) +
+/// type + rdata. TTL and the cache-flush bit are intentionally excluded, so
+/// the same logical record maps to a single key regardless of the TTL it is
+/// sent with.
 fn rate_limit_key(record: &DnsRecordBox) -> String {
     format!(
         "{}-{}-{}",

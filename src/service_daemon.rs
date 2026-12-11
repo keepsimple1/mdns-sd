@@ -1785,23 +1785,28 @@ impl Zeroconf {
         debug!("Starting cleanup for shutdown");
 
         // 1. Unregister all services - send goodbye packets
+        // Each service is removed before its goodbyes, so that the last service
+        // on a hostname withdraws the host's address records.
         let service_names: Vec<String> = self.my_services.keys().cloned().collect();
         for fullname in service_names {
-            if let Some(info) = self.my_services.get(&fullname) {
+            if let Some(info) = self.my_services.remove(&fullname) {
                 debug!("Unregistering service during shutdown: {}", fullname);
 
                 for intf in self.my_intfs.values() {
                     if let Some(sock) = self.ipv4_sock.as_ref() {
-                        self.unregister_service(info, intf, &sock.pktinfo);
+                        self.unregister_service(&info, intf, &sock.pktinfo);
                     }
 
                     if let Some(sock) = self.ipv6_sock.as_ref() {
-                        self.unregister_service(info, intf, &sock.pktinfo);
+                        self.unregister_service(&info, intf, &sock.pktinfo);
                     }
+                }
+
+                for dns_registry in self.dns_registry_map.values_mut() {
+                    dns_registry.forget_announced_service(&fullname);
                 }
             }
         }
-        self.my_services.clear();
 
         // 2. Stop all browse operations
         let browse_types: Vec<String> = self.service_queriers.keys().cloned().collect();
@@ -2867,94 +2872,55 @@ impl Zeroconf {
     /// Sends goodbye packets (TTL 0) for `info` on `intf` via `sock`, and returns the
     /// packet sent, or an empty vec if nothing was sent.
     ///
-    /// Nothing is sent unless the service was announced on `intf`.
+    /// Pre-requisite: `info` must already be removed from `self.my_services`: its address
+    /// records are withdrawn only if no service left in `my_services` uses its hostname.
     fn unregister_service(
         &self,
         info: &ServiceInfo,
         intf: &MyIntf,
         sock: &PktInfoUdpSocket,
     ) -> Vec<u8> {
-        // A goodbye withdraws what we announced (RFC 6762 section 10.1). Until our
-        // probes finish, the names may belong to another responder, and peers would
-        // drop its records instead: the PTR is identical, and the cache-flush bit on
-        // SRV and TXT flushes the owner's records too.
-        if info.get_status(intf.index) != ServiceStatus::Announced {
+        let is_ipv4 = sock.domain() == Domain::IPV4;
+        let Some(dns_registry) = self.dns_registry_map.get(&intf.index) else {
+            return vec![];
+        };
+
+        // A goodbye withdraws what peers cached from us (RFC 6762 section 10.1),
+        // i.e. the records we announced and still own, under the names they were
+        // sent with.
+        let fullname = info.get_fullname();
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        for record in dns_registry.announced(fullname, is_ipv4) {
+            // Address records belong to the host, and other services may still
+            // use them.
+            if matches!(record.get_type(), RRType::A | RRType::AAAA)
+                && self.is_hostname_used_by_others(
+                    dns_registry,
+                    intf,
+                    fullname,
+                    record.get_name(),
+                    is_ipv4,
+                )
+            {
+                trace!(
+                    "unregister: keep {} {} for other services",
+                    record.get_type(),
+                    record.get_name()
+                );
+                continue;
+            }
+
+            let mut goodbye = record.clone();
+            goodbye.get_record_mut().zero_ttl();
+            out.add_answer_box(goodbye);
+        }
+
+        if out.answers_count() == 0 {
             debug!(
-                "unregister: skip goodbye for {} on {}: not announced",
-                info.get_fullname(),
+                "unregister: no goodbye for {fullname} on {} (ipv4: {is_ipv4}): nothing announced",
                 intf.name
             );
             return vec![];
-        }
-
-        let is_ipv4 = sock.domain() == Domain::IPV4;
-
-        // Goodbye records must carry the names peers actually cached: if
-        // probing renamed a record on this interface, withdraw the renamed
-        // name, not the original one from `ServiceInfo`.
-        let (fullname, hostname) = match self.dns_registry_map.get(&intf.index) {
-            Some(dns_registry) => (
-                dns_registry.resolve_name(info.get_fullname()),
-                dns_registry.resolve_name(info.get_hostname()),
-            ),
-            None => (info.get_fullname(), info.get_hostname()),
-        };
-
-        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-        out.add_answer_record(DnsPointer::new(
-            info.get_type(),
-            RRType::PTR,
-            CLASS_IN,
-            0,
-            fullname.to_string(),
-        ));
-
-        if let Some(sub) = info.get_subtype() {
-            trace!("Adding subdomain {}", sub);
-            out.add_answer_record(DnsPointer::new(
-                sub,
-                RRType::PTR,
-                CLASS_IN,
-                0,
-                fullname.to_string(),
-            ));
-        }
-
-        out.add_answer_record(DnsSrv::new(
-            fullname,
-            CLASS_IN | CLASS_CACHE_FLUSH,
-            0,
-            info.get_priority(),
-            info.get_weight(),
-            info.get_port(),
-            hostname.to_string(),
-        ));
-        out.add_answer_record(DnsTxt::new(
-            fullname,
-            CLASS_IN | CLASS_CACHE_FLUSH,
-            0,
-            info.generate_txt(),
-        ));
-
-        let if_addrs = if is_ipv4 {
-            info.get_addrs_on_my_intf_v4(intf)
-        } else {
-            info.get_addrs_on_my_intf_v6(intf)
-        };
-
-        if if_addrs.is_empty() {
-            return vec![];
-        }
-
-        for address in if_addrs {
-            out.add_answer_record(DnsAddress::new(
-                hostname,
-                ip_address_rr_type(&address),
-                CLASS_IN | CLASS_CACHE_FLUSH,
-                0,
-                address,
-                intf.into(),
-            ));
         }
 
         // Only (at most) one packet is expected to be sent out.
@@ -2967,6 +2933,34 @@ impl Zeroconf {
             }
         };
         sent_vec.into_iter().next().unwrap_or_default()
+    }
+
+    /// Returns true if a registered service other than `our_name` uses
+    /// `hostname`, so that the host's address records must not be withdrawn.
+    fn is_hostname_used_by_others(
+        &self,
+        dns_registry: &DnsRegistry,
+        intf: &MyIntf,
+        our_name: &str,
+        hostname: &str,
+        is_ipv4: bool,
+    ) -> bool {
+        let uses_hostname = |other: &ServiceInfo| {
+            let has_addrs = if is_ipv4 {
+                !other.get_addrs_on_my_intf_v4(intf).is_empty()
+            } else {
+                !other.get_addrs_on_my_intf_v6(intf).is_empty()
+            };
+            has_addrs
+                && dns_registry
+                    .resolve_name(other.get_hostname())
+                    .eq_ignore_ascii_case(hostname)
+        };
+
+        self.my_services
+            .iter()
+            .any(|(name, other)| !name.eq_ignore_ascii_case(our_name) && uses_hostname(other))
+            || dns_registry.is_hostname_announced_by_others(our_name, hostname, is_ipv4)
     }
 
     /// Binds a channel `listener` to querying mDNS hostnames.
@@ -3750,6 +3744,10 @@ impl Zeroconf {
             }
 
             let mut waiting_services = probe.waiting_services.clone();
+
+            // `name` now belongs to another responder: a goodbye from us must
+            // not withdraw its records.
+            dns_registry.forget_announced_name(name);
 
             // The address records of this host that already finished probing
             // also move to the new hostname, so that the new probe has all of
@@ -4671,6 +4669,10 @@ impl Zeroconf {
 
                 for t in timers {
                     self.add_timer(t);
+                }
+
+                for dns_registry in self.dns_registry_map.values_mut() {
+                    dns_registry.forget_announced_service(&fullname);
                 }
 
                 self.increase_counter(Counter::Unregister, 1);
@@ -5783,6 +5785,10 @@ fn announce_service_on_intf(
 ) -> MyResult<bool> {
     let is_ipv4 = sock.domain() == Domain::IPV4;
     if let Some(mut out) = prepare_announce(info, intf, dns_registry, is_ipv4) {
+        // Remember the whole announcement: a record dropped by the rate limiter
+        // later could be just a shared record with another announcement.
+        let announced = out._answers().to_vec();
+
         // RFC 6762 §6: a record MUST NOT be multicast on an interface more than
         // once per second. Announcements are unsolicited multicast responses.
         dns_registry.apply_multicast_rate_limit(
@@ -5794,6 +5800,7 @@ fn announce_service_on_intf(
         if out.answers_count() > 0 {
             let _ = send_dns_outgoing(&out, intf, sock, port, None, None)?;
         }
+        dns_registry.record_announced(info.get_fullname(), is_ipv4, &announced);
         return Ok(true);
     }
 
@@ -6784,6 +6791,239 @@ mod tests {
         assert!(
             unregister(&mut daemon, &fullname),
             "an announced service must send goodbyes"
+        );
+    }
+
+    /// Registers a service of type `_goodbye-set._tcp.local.` on `hostname`
+    /// with the loopback address, and returns its lowercase fullname.
+    fn register_goodbye_test_service(
+        daemon: &mut super::Zeroconf,
+        instance: &str,
+        hostname: &str,
+    ) -> String {
+        let service = ServiceInfo::new(
+            "_goodbye-set._tcp.local.",
+            instance,
+            hostname,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            8080,
+            None,
+        )
+        .unwrap();
+        let fullname = service.get_fullname().to_lowercase();
+        daemon.register_service(service);
+        fullname
+    }
+
+    /// Unregisters `fullname`, and returns the records of the goodbyes sent as
+    /// `(type, name, rdata)`, sorted by type number (A, PTR, TXT, SRV), then
+    /// name and rdata. Every goodbye record must be sent with TTL 0.
+    fn unregister_goodbyes(
+        daemon: &mut super::Zeroconf,
+        index: u32,
+        fullname: &str,
+    ) -> Vec<(RRType, String, String)> {
+        let (resp_s, resp_r) = flume::bounded(1);
+        daemon.retransmissions.clear();
+        daemon.exec_command_unregister(false, fullname.to_string(), resp_s);
+        assert!(matches!(resp_r.try_recv(), Ok(super::UnregisterStatus::OK)));
+
+        // A resend is scheduled with each goodbye packet that was sent.
+        let mut records = Vec::new();
+        for rerun in daemon.retransmissions.drain(..) {
+            let super::Command::UnregisterResend(packet, _, _) = rerun.command else {
+                continue;
+            };
+            let interface = InterfaceId {
+                name: "loopback-test".to_string(),
+                index,
+            };
+            let msg = DnsIncoming::new(packet, interface).unwrap();
+            for answer in msg.answers() {
+                // Sent with TTL 0, which a received response records as 1
+                // (RFC 6762 section 10.1).
+                assert_eq!(answer.get_record().get_ttl(), 1, "{answer:?}");
+                records.push((
+                    answer.get_type(),
+                    answer.get_name().to_string(),
+                    answer.rdata_print(),
+                ));
+            }
+        }
+        records.sort_by(|a, b| (a.0 as u16, &a.1, &a.2).cmp(&(b.0 as u16, &b.1, &b.2)));
+        records
+    }
+
+    fn goodbye_types(records: &[(RRType, String, String)]) -> Vec<RRType> {
+        records.iter().map(|(ty, _, _)| *ty).collect()
+    }
+
+    /// A goodbye withdraws exactly the records announced: nothing for a service
+    /// that was never announced, and the host's address records only with the
+    /// last service on the hostname.
+    #[test]
+    fn test_goodbye_withdraws_announced_records() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let ty = "_goodbye-set._tcp.local.";
+
+        // Never announced: nothing to withdraw.
+        let fullname = register_goodbye_test_service(&mut daemon, "never", "bye-never.local.");
+        assert!(unregister_goodbyes(&mut daemon, index, &fullname).is_empty());
+        assert!(daemon.dns_registry_map[&index].announced_v4.is_empty());
+
+        // Announced: PTR, SRV, TXT and the address.
+        let fullname = register_goodbye_test_service(&mut daemon, "alone", "bye-alone.local.");
+        finish_probes(&mut daemon, index);
+        let records = unregister_goodbyes(&mut daemon, index, &fullname);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::A, RRType::PTR, RRType::TXT, RRType::SRV]
+        );
+        assert_eq!(records[0].1, "bye-alone.local.");
+        assert_eq!(records[1], (RRType::PTR, ty.to_string(), fullname.clone()));
+        assert_eq!(records[2].1, fullname);
+        assert_eq!(records[3].1, fullname);
+        assert!(records[3].2.contains("bye-alone.local."));
+        assert!(daemon.dns_registry_map[&index]
+            .announced(&fullname, true)
+            .is_empty());
+
+        // Two services on one hostname: the address goes with the last one.
+        let one = register_goodbye_test_service(&mut daemon, "one", "bye-shared.local.");
+        let two = register_goodbye_test_service(&mut daemon, "two", "bye-shared.local.");
+        finish_probes(&mut daemon, index);
+        let records = unregister_goodbyes(&mut daemon, index, &one);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::PTR, RRType::TXT, RRType::SRV],
+            "the address is still used by the other service"
+        );
+        assert!(records.iter().all(|(_, name, rdata)| {
+            name.eq_ignore_ascii_case(&one) || rdata.eq_ignore_ascii_case(&one)
+        }));
+        let records = unregister_goodbyes(&mut daemon, index, &two);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::A, RRType::PTR, RRType::TXT, RRType::SRV]
+        );
+        assert_eq!(records[0].1, "bye-shared.local.");
+    }
+
+    /// A hostname's address records stay while another service's announcement
+    /// still points to it, even when no registered service uses the hostname
+    /// any more. Here the other service was re-registered on a new hostname
+    /// that is still being probed.
+    #[test]
+    fn test_goodbye_keeps_address_announced_by_others() {
+        use crate::service_info::ServiceStatus;
+
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let old_host = "bye-old.local.";
+        let new_host = "bye-new.local.";
+        let a = register_goodbye_test_service(&mut daemon, "a", old_host);
+        let b = register_goodbye_test_service(&mut daemon, "b", old_host);
+        finish_probes(&mut daemon, index);
+
+        // B moves to a new hostname. Its new SRV must be probed first, so peers
+        // still hold B's announcement on the old hostname.
+        assert_eq!(register_goodbye_test_service(&mut daemon, "b", new_host), b);
+        assert_eq!(daemon.my_services[&b].get_hostname(), new_host);
+        assert_eq!(
+            daemon.my_services[&b].get_status(index),
+            ServiceStatus::Probing
+        );
+
+        // No registered service is on the old hostname, but B's announcement
+        // is: A leaves the address to B.
+        let records = unregister_goodbyes(&mut daemon, index, &a);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::PTR, RRType::TXT, RRType::SRV],
+            "B's announcement still uses the old hostname"
+        );
+
+        // B withdraws what it announced: the old address and the SRV to it.
+        let records = unregister_goodbyes(&mut daemon, index, &b);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::A, RRType::PTR, RRType::TXT, RRType::SRV]
+        );
+        assert_eq!(records[0].1, old_host);
+        assert!(records[3].2.contains(old_host));
+    }
+
+    /// After a hostname conflict, a service unregistered while it probes again
+    /// still withdraws what it announced under the names it keeps: PTR, TXT and
+    /// the SRV with the old target. The lost hostname now belongs to another
+    /// host, and the new one was never announced, so no address is withdrawn.
+    #[test]
+    fn test_goodbye_during_reprobe_after_hostname_rename() {
+        use crate::service_info::ServiceStatus;
+
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let hostname = "bye-rename.local.";
+        let fullname = register_goodbye_test_service(&mut daemon, "renamed", hostname);
+        finish_probes(&mut daemon, index);
+        assert_eq!(
+            daemon.my_services[&fullname].get_status(index),
+            ServiceStatus::Announced
+        );
+
+        // The hostname is probed again for a new address, and another host
+        // answers for it with an address of its own.
+        let interface = InterfaceId {
+            name: "loopback-test".to_string(),
+            index,
+        };
+        daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .probing
+            .entry(hostname.to_string())
+            .or_insert_with(|| Probe::new(Instant::now()))
+            .insert_record(
+                DnsAddress::new(
+                    hostname,
+                    RRType::A,
+                    CLASS_IN | CLASS_CACHE_FLUSH,
+                    120,
+                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                    interface.clone(),
+                )
+                .boxed(),
+            );
+        let mut response = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        response.add_answer_record(DnsAddress::new(
+            hostname,
+            RRType::A,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+            interface.clone(),
+        ));
+        let packet = response.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        let msg = DnsIncoming::new(packet, interface).unwrap();
+        daemon.conflict_handler(&msg, index);
+
+        let registry = &daemon.dns_registry_map[&index];
+        assert_eq!(registry.resolve_name(hostname), "bye-rename-2.local.");
+        assert_eq!(
+            daemon.my_services[&fullname].get_status(index),
+            ServiceStatus::Probing
+        );
+
+        let records = unregister_goodbyes(&mut daemon, index, &fullname);
+        assert_eq!(
+            goodbye_types(&records),
+            vec![RRType::PTR, RRType::TXT, RRType::SRV]
+        );
+        let (_, srv_name, srv_rdata) = &records[2];
+        assert_eq!(srv_name, &fullname);
+        assert!(
+            srv_rdata.contains(hostname),
+            "the SRV peers cached points to the old hostname: {}",
+            srv_rdata
         );
     }
 
