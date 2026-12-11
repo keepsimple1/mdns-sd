@@ -1079,8 +1079,8 @@ struct DelayedResponse {
     /// When to rebuild and send the response.
     next_time: Instant,
     query: DnsIncoming,
-    querier_addr: SocketAddr,
     if_index: u32,
+    is_ipv4: bool,
 }
 
 /// Specify kinds of interfaces. It is used to enable or to disable interfaces in the daemon.
@@ -3936,6 +3936,10 @@ impl Zeroconf {
         querier_addr: SocketAddr,
         dst: IpAddr,
     ) {
+        let querier_ip = querier_addr.ip();
+        let is_ipv4 = querier_ip.is_ipv4();
+        let legacy_querier = self.is_legacy_querier(querier_addr);
+
         let Some(intf) = self.my_intfs.get(&if_index) else {
             debug!("handle_query: no intf found for index {if_index}");
             return;
@@ -3946,7 +3950,7 @@ impl Zeroconf {
         // from elsewhere, possibly with a spoofed source, and a reply would make
         // this host a reflector. This check comes before anything else, so that
         // such a query cannot affect our state either (e.g. probe tiebreaking).
-        if is_off_link_unicast(&dst, &querier_addr.ip(), &intf.addrs) {
+        if is_off_link_unicast(&dst, &querier_ip, &intf.addrs) {
             debug!(
                 "handle_query: ignoring query sent to {} from off-link {} on intf {}",
                 dst, querier_addr, intf.name
@@ -3954,9 +3958,9 @@ impl Zeroconf {
             return;
         }
 
-        let (mut out, delayed) = self.build_query_response(&msg, if_index, querier_addr);
-        // Defer PTR responses (RFC 6762 §6).
-        if delayed && out.answers_count() > 0 {
+        let (mut out, delayed) = self.build_query_response(&msg, if_index, is_ipv4, legacy_querier);
+        // Defer responses with shared (PTR) answers (RFC 6762 §6).
+        if delayed {
             self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
             let delay =
                 fastrand::u64(SHARED_RESPONSE_DELAY_MIN_MILLIS..SHARED_RESPONSE_DELAY_MAX_MILLIS);
@@ -3964,8 +3968,8 @@ impl Zeroconf {
             self.delayed_responses.push(DelayedResponse {
                 next_time,
                 query: msg,
-                querier_addr,
                 if_index,
+                is_ipv4,
             });
             self.add_timer(next_time);
             return;
@@ -3978,20 +3982,21 @@ impl Zeroconf {
         self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
     }
 
-    /// Builds an answer from the current registrations. For delayed queries,
-    /// this runs in `handle_query` and again when the timer fires.
-    /// It must leave daemon state untouched apart from probe tiebreaking.
+    /// Builds a response to `msg` from the current registrations.
+    ///
+    /// The returned `bool` is `true` if the response has shared (PTR) answers
+    /// and should be deferred (RFC 6762 §6). For a deferred query this runs
+    /// again when the timer fires, so it must not change daemon state apart
+    /// from probe tiebreaking.
     fn build_query_response(
         &mut self,
         msg: &DnsIncoming,
         if_index: u32,
-        querier_addr: SocketAddr,
+        is_ipv4: bool,
+        legacy_querier: bool,
     ) -> (DnsOutgoing, bool) {
-        let is_ipv4 = querier_addr.is_ipv4();
-
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         let mut delayed = false;
-        let legacy_querier = self.is_legacy_querier(querier_addr);
 
         // Special meta-query "_services._dns-sd._udp.<Domain>".
         // See https://datatracker.ietf.org/doc/html/rfc6763#section-9
@@ -4212,8 +4217,11 @@ impl Zeroconf {
     }
 
     /// Rebuilds a deferred PTR response using the current registrations.
+    ///
+    /// Only non-legacy queries are deferred, so `legacy_querier` is `false` here.
     fn rebuild_delayed_response(&mut self, resp: &DelayedResponse) -> Option<DnsOutgoing> {
-        let (mut out, _) = self.build_query_response(&resp.query, resp.if_index, resp.querier_addr);
+        let (mut out, _) =
+            self.build_query_response(&resp.query, resp.if_index, resp.is_ipv4, false);
         if out.answers_count() == 0 {
             return None;
         }
@@ -4222,12 +4230,16 @@ impl Zeroconf {
     }
 
     /// Multicasts a deferred PTR response subject to the usual RFC 6762 §6 rate limit.
+    ///
+    /// The original querier is no longer known, so the response is always a plain multicast
+    /// (no unicast destination, no source-address preference).
     fn send_delayed_response(&mut self, resp: DelayedResponse) {
         let Some(mut out) = self.rebuild_delayed_response(&resp) else {
             return;
         };
-        let if_index = resp.if_index;
-        let is_ipv4 = resp.querier_addr.is_ipv4();
+        let DelayedResponse {
+            if_index, is_ipv4, ..
+        } = resp;
 
         let sock_opt = if is_ipv4 {
             &self.ipv4_sock
@@ -6963,10 +6975,9 @@ mod tests {
             IpAddr::V4(GROUP_ADDR_V4),
         );
         assert_eq!(daemon.delayed_responses.len(), 1);
-        assert_eq!(
-            daemon.delayed_responses[0].query.questions()[0].entry_type(),
-            RRType::PTR
-        );
+        let pending = daemon.delayed_responses.pop().unwrap();
+        let response = daemon.rebuild_delayed_response(&pending).unwrap();
+        assert_eq!(response.answers_count(), 1);
     }
 
     #[test]
