@@ -4035,7 +4035,14 @@ impl Zeroconf {
                     }
 
                     if service.matches_type_or_subtype(q_name) {
-                        out.add_answer_with_additionals(msg, service, intf, dns_registry, is_ipv4);
+                        out.add_answer_with_additionals(
+                            msg,
+                            q_name,
+                            service,
+                            intf,
+                            dns_registry,
+                            is_ipv4,
+                        );
                     } else if q_name == META_QUERY {
                         let ttl = service.get_other_ttl();
                         let alias = service.get_type().to_string();
@@ -7166,6 +7173,178 @@ mod tests {
         assert!(daemon.delayed_responses.is_empty());
     }
 
+    const PARENT: &str = "_http._tcp.local.";
+    const SUBTYPE: &str = "_printer._sub._http._tcp.local.";
+    const INSTANCE: &str = "printer._http._tcp.local.";
+
+    struct SubtypeResponder {
+        daemon: super::Zeroconf,
+        interface: InterfaceId,
+    }
+
+    impl SubtypeResponder {
+        fn new() -> Self {
+            let mut responder = new_test_zeroconf();
+            let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let intf = responder
+                .my_intfs
+                .values()
+                .find(|intf| intf.addrs.iter().any(|addr| addr.ip() == address))
+                .unwrap();
+            let interface = InterfaceId::from(intf);
+            let mut service = ServiceInfo::new(
+                SUBTYPE,
+                "printer",
+                "printer.local.",
+                address,
+                8080,
+                &[("id", "one")][..],
+            )
+            .unwrap();
+            service.set_status(interface.index, ServiceStatus::Announced);
+            responder
+                .my_services
+                .insert(service.get_fullname().to_owned(), service);
+
+            Self {
+                daemon: responder,
+                interface,
+            }
+        }
+
+        fn reply(
+            &mut self,
+            questions: &[(&str, RRType)],
+            known: Option<(&str, &str, u32)>,
+        ) -> Option<DnsIncoming> {
+            let interface = &self.interface;
+            let decode = |out: DnsOutgoing| {
+                let mut packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
+                assert_eq!(packets.len(), 1);
+                DnsIncoming::new(packets.pop().unwrap(), interface.clone()).unwrap()
+            };
+            let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+            for &(name, ty) in questions {
+                query.add_question(name, ty);
+            }
+            if let Some((owner, alias, ttl)) = known {
+                query.add_answer_record(DnsPointer::new(
+                    owner,
+                    RRType::PTR,
+                    CLASS_IN,
+                    ttl,
+                    alias.into(),
+                ));
+            }
+            self.daemon.handle_query(
+                decode(query),
+                self.interface.index,
+                (Ipv4Addr::LOCALHOST, self.daemon.port).into(),
+                GROUP_ADDR_V4.into(),
+            );
+            let respond = super::Counter::Respond.to_string();
+            assert_eq!(self.daemon.counters.get(&respond), None);
+            let pending = self.daemon.delayed_responses.pop()?;
+            assert!(self.daemon.delayed_responses.is_empty());
+            let response = self.daemon.rebuild_delayed_response(&pending).unwrap();
+            Some(decode(response))
+        }
+    }
+
+    fn ptr_owners(records: &[DnsRecordBox]) -> Vec<&str> {
+        records
+            .iter()
+            .filter_map(|record| record.any().downcast_ref::<DnsPointer>())
+            .map(|ptr| {
+                assert_eq!(ptr.alias(), INSTANCE);
+                ptr.get_name()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_subtype_ptr_cold_browse_resolves_on_first_reply() {
+        let mut responder = SubtypeResponder::new();
+        let reply = responder.reply(&[(SUBTYPE, RRType::PTR)], None).unwrap();
+        let mut browser = new_test_zeroconf();
+        let (tx, rx) = flume::unbounded();
+        browser.service_queriers.insert(SUBTYPE.into(), tx);
+        browser.handle_response(reply, responder.interface.index);
+
+        let found: Vec<_> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                ServiceEvent::ServiceResolved(service) => Some(service),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1);
+        let service = &found[0];
+        assert_eq!(service.get_fullname(), INSTANCE);
+        assert_eq!(service.get_subtype().as_deref(), Some(SUBTYPE));
+        assert_eq!(service.get_hostname(), "printer.local.");
+        assert_eq!(service.get_port(), 8080);
+        assert_eq!(service.get_property_val_str("id"), Some("one"));
+        assert_eq!(
+            service.get_addresses_v4(),
+            HashSet::from([Ipv4Addr::LOCALHOST])
+        );
+    }
+
+    #[test]
+    fn test_subtype_ptr_answer_sections() {
+        let mut responder = SubtypeResponder::new();
+        for ty in [RRType::PTR, RRType::ANY] {
+            let cases = [(SUBTYPE, vec![]), (PARENT, vec![SUBTYPE])];
+            for (name, expected_additional) in cases {
+                let reply = responder.reply(&[(name, ty)], None).unwrap();
+                assert_eq!(ptr_owners(reply.answers()), [name]);
+                assert_eq!(ptr_owners(reply.additionals()), expected_additional);
+            }
+
+            for names in [[PARENT, SUBTYPE], [SUBTYPE, PARENT]] {
+                let questions = names.map(|name| (name, ty));
+                let reply = responder.reply(&questions, None).unwrap();
+                let mut owners = ptr_owners(reply.answers());
+                owners.sort_unstable();
+                assert_eq!(owners, [PARENT, SUBTYPE]);
+                assert!(ptr_owners(reply.additionals()).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_subtype_ptr_known_answers() {
+        let mut responder = SubtypeResponder::new();
+        for (known_name, other_name) in [(PARENT, SUBTYPE), (SUBTYPE, PARENT)] {
+            let known = Some((known_name, INSTANCE, 4500));
+            assert!(responder
+                .reply(&[(known_name, RRType::PTR)], known)
+                .is_none());
+
+            for questions in [
+                vec![(other_name, RRType::PTR)],
+                vec![(known_name, RRType::PTR), (other_name, RRType::ANY)],
+            ] {
+                let reply = responder
+                    .reply(&questions, known)
+                    .expect("a known PTR must not suppress the other PTR");
+                assert_eq!(ptr_owners(reply.answers()), [other_name]);
+                assert!(ptr_owners(reply.additionals()).is_empty());
+            }
+
+            for stale_or_unrelated in [
+                (known_name, INSTANCE, 1),
+                (known_name, "other._http._tcp.local.", 4500),
+            ] {
+                let reply = responder
+                    .reply(&[(known_name, RRType::PTR)], Some(stale_or_unrelated))
+                    .expect("a stale or unrelated PTR must not suppress the answer");
+                assert_eq!(ptr_owners(reply.answers()), [known_name]);
+            }
+        }
+    }
+
     /// RFC 6762 §6.5: an ANY question for a service type gets its PTR answer,
     /// deferred like any shared answer (§6). ANY questions for a host or an
     /// instance name get unique answers, which are still sent at once.
@@ -8779,7 +8958,14 @@ mod tests {
             let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
             let msg = DnsIncoming::new(packets[0].clone(), (&intf).into()).unwrap();
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-            out.add_answer_with_additionals(&msg, service, &intf, registry, true);
+            out.add_answer_with_additionals(
+                &msg,
+                service.get_type(),
+                service,
+                &intf,
+                registry,
+                true,
+            );
             let mut addrs: Vec<_> = out
                 .additionals()
                 .iter()
