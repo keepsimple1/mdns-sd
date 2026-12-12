@@ -584,10 +584,57 @@ impl ServiceDaemon {
     ///
     /// Returns [`Error::DaemonShutdown`] if the daemon thread has already exited.
     pub fn browse(&self, service_type: &str) -> Result<Receiver<ServiceEvent>> {
+        self.browse_with(service_type, BrowseOptions::default())
+    }
+
+    /// Starts browsing for a specific service type, with `options`.
+    ///
+    /// Works like [`browse`](Self::browse), which is the same as calling this
+    /// method with [`BrowseOptions::default()`]. See [`BrowseOptions`] for the
+    /// available options.
+    ///
+    /// The options belong to this subscription. Browsing the same `service_type`
+    /// again replaces both the receiver and the options.
+    ///
+    /// # Examples
+    ///
+    /// Browse a service type and report the subtypes of each instance:
+    ///
+    /// ```no_run
+    /// use mdns_sd::{BrowseOptions, ServiceDaemon, ServiceEvent};
+    ///
+    /// let mdns = ServiceDaemon::new().expect("Failed to create daemon");
+    /// let options = BrowseOptions::new().with_live_subtypes(true);
+    /// let receiver = mdns
+    ///     .browse_with("_http._tcp.local.", options)
+    ///     .expect("Failed to browse");
+    ///
+    /// while let Ok(event) = receiver.recv() {
+    ///     if let ServiceEvent::ServiceResolved(resolved) = event {
+    ///         // For example: {"_printer._sub._http._tcp.local."}
+    ///         println!("{}: {:?}", resolved.fullname, resolved.live_subtypes);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`browse`](Self::browse).
+    pub fn browse_with(
+        &self,
+        service_type: &str,
+        options: BrowseOptions,
+    ) -> Result<Receiver<ServiceEvent>> {
         check_domain_suffix(service_type)?;
 
         let (resp_s, resp_r) = bounded(EVENT_CHANNEL_CAPACITY);
-        self.send_cmd(Command::Browse(service_type.to_string(), 1, false, resp_s))?;
+        self.send_cmd(Command::Browse(
+            service_type.to_string(),
+            1,
+            false,
+            resp_s,
+            options,
+        ))?;
         Ok(resp_r)
     }
 
@@ -610,7 +657,13 @@ impl ServiceDaemon {
         check_domain_suffix(service_type)?;
 
         let (resp_s, resp_r) = bounded(EVENT_CHANNEL_CAPACITY);
-        self.send_cmd(Command::Browse(service_type.to_string(), 1, true, resp_s))?;
+        self.send_cmd(Command::Browse(
+            service_type.to_string(),
+            1,
+            true,
+            resp_s,
+            BrowseOptions::default(),
+        ))?;
         Ok(resp_r)
     }
 
@@ -1264,6 +1317,11 @@ struct Zeroconf {
     /// Active "Browse" commands.
     service_queriers: HashMap<String, Sender<ServiceEvent>>, // <ty_domain, channel::sender>
 
+    /// Options of the active "Browse" commands, keyed like `service_queriers`.
+    ///
+    /// A name without an entry uses the default options.
+    browse_options: HashMap<String, BrowseOptions>,
+
     /// Active "ResolveHostname" commands.
     ///
     /// The timestamps are set at the future timestamp when the command should timeout.
@@ -1637,6 +1695,7 @@ impl Zeroconf {
             dns_registry_map,
             hostname_resolvers: HashMap::new(),
             service_queriers: HashMap::new(),
+            browse_options: HashMap::new(),
             retransmissions: Vec::new(),
             delayed_responses: Vec::new(),
             counters: HashMap::new(),
@@ -1677,7 +1736,7 @@ impl Zeroconf {
 
     fn clear_service_retransmissions(&mut self, ty_domain: &str) {
         self.retransmissions
-            .retain(|r| !matches!(&r.command, Command::Browse(t, _, _, _) if t == ty_domain));
+            .retain(|r| !matches!(&r.command, Command::Browse(t, ..) if t == ty_domain));
     }
 
     fn clear_hostname_retransmissions(&mut self, hostname: &str) {
@@ -1692,6 +1751,7 @@ impl Zeroconf {
 
     fn remove_service_subscription(&mut self, ty_domain: &str) -> Option<Sender<ServiceEvent>> {
         let sender = self.service_queriers.remove(ty_domain);
+        self.browse_options.remove(ty_domain);
         self.clear_service_retransmissions(ty_domain);
         sender
     }
@@ -1704,6 +1764,27 @@ impl Zeroconf {
         let entry = self.hostname_resolvers.remove(&key);
         self.clear_hostname_retransmissions(&key);
         entry
+    }
+
+    /// Returns whether an active browse of `browsed` asked for the subtypes of
+    /// each instance.
+    fn wants_subtypes(&self, browsed: &str) -> bool {
+        self.service_queriers.contains_key(browsed)
+            && self
+                .browse_options
+                .get(browsed)
+                .is_some_and(BrowseOptions::live_subtypes)
+    }
+
+    /// Returns the primary service types whose subtypes an active browse asked for.
+    fn subtype_watched_types(&self) -> HashSet<String> {
+        self.browse_options
+            .iter()
+            .filter(|(browsed, options)| {
+                options.live_subtypes() && self.service_queriers.contains_key(*browsed)
+            })
+            .map(|(browsed, _)| split_sub_domain(browsed).0.to_string())
+            .collect()
     }
 
     fn service_live(&self, ty_domain: &str, sender: &Sender<ServiceEvent>) -> bool {
@@ -1807,6 +1888,7 @@ impl Zeroconf {
         let browse_types: Vec<String> = self.service_queriers.keys().cloned().collect();
         for ty_domain in browse_types {
             debug!("Stopping browse during shutdown: {}", ty_domain);
+            self.browse_options.remove(&ty_domain);
             if let Some(sender) = self.service_queriers.remove(&ty_domain) {
                 // Notify the client
                 if let Err(e) = sender.try_send(ServiceEvent::SearchStopped(ty_domain.clone())) {
@@ -1952,14 +2034,7 @@ impl Zeroconf {
             let now = Instant::now();
 
             // Notify service listeners about the expired records.
-            let expired_services = self.cache.evict_expired_services(now);
-            if !expired_services.is_empty() {
-                debug!(
-                    "run: send {} service removal to listeners",
-                    expired_services.len()
-                );
-                self.notify_service_removal(expired_services);
-            }
+            self.evict_expired_services(now);
 
             // Notify hostname listeners about the expired records.
             let expired_addrs = self.cache.evict_expired_addr(now);
@@ -3342,9 +3417,16 @@ impl Zeroconf {
     /// `ty_domain` is the browsed name, the same name that `ServiceFound` and
     /// `ServiceRemoved` carry. If the same instance is also found by browsing
     /// another name, that browse gets its own `ResolvedService`.
+    ///
+    /// `live_subtypes` is filled in only if the browse asked for subtypes.
     fn resolve_service_from_cache(&self, browsed: &str, fullname: &str) -> Result<ResolvedService> {
         let now = Instant::now();
-        let (_, sub_ty_domain) = split_sub_domain(browsed);
+        let (primary_type, sub_ty_domain) = split_sub_domain(browsed);
+        let live_subtypes = if self.wants_subtypes(browsed) {
+            self.cache.live_subtypes(primary_type, fullname, now)
+        } else {
+            HashSet::new()
+        };
         let mut resolved_service = ResolvedService {
             ty_domain: browsed.to_string(),
             sub_ty_domain: sub_ty_domain.map(str::to_string),
@@ -3353,6 +3435,7 @@ impl Zeroconf {
             port: 0,
             addresses: HashSet::new(),
             txt_properties: TxtProperties::new(),
+            live_subtypes,
         };
 
         // resolve SRV record
@@ -3479,7 +3562,17 @@ impl Zeroconf {
         msg.answers_mut().retain(&mut record_predicate);
         msg.authorities_mut().retain(&mut record_predicate);
         msg.additionals_mut().retain(&mut record_predicate);
+        // Subtypes of the types in `watched` are reported in `live_subtypes`.
+        // `subtype_changes` collects (service type, instance) pairs whose subtypes
+        // were withdrawn or restored without other changes to the instance.
+        let watched = self.subtype_watched_types();
+        let mut subtype_changes = HashSet::new();
         for (name, alias) in removed_ptrs {
+            if let (ty, Some(_)) = split_sub_domain(&name) {
+                if watched.contains(ty) {
+                    subtype_changes.insert((ty.to_string(), alias.clone()));
+                }
+            }
             self.push_service(&name, ServiceEvent::ServiceRemoved(name.clone(), alias));
         }
 
@@ -3540,6 +3633,10 @@ impl Zeroconf {
             return;
         };
         for record in msg.all_records() {
+            // For a subtype PTR already in the cache: (service type, instance,
+            // whether the cached record is live).
+            let subtype_before = self.watched_subtype_ptr(&watched, &record, now);
+
             match self
                 .cache
                 .add_or_update(my_intf, record, &mut timers, is_for_us)
@@ -3587,6 +3684,14 @@ impl Zeroconf {
                 Some((dns_record, false)) => {
                     timers.push(dns_record.record.get_record().get_expire_time());
                     timers.push(dns_record.record.get_record().get_refresh_time());
+
+                    // A goodbye (TTL 1) withdraws a subtype, and a new announcement
+                    // can restore it before it expires.
+                    if let Some((ty, instance, was_live)) = subtype_before {
+                        if was_live == dns_record.record.expires_soon(now) {
+                            subtype_changes.insert((ty, instance));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3630,6 +3735,96 @@ impl Zeroconf {
         }
 
         self.resolve_updated_instances(&updated_instances);
+
+        // Instances in `updated_instances` were just resolved with fresh subtypes.
+        subtype_changes.retain(|(_, instance)| !updated_instances.contains(instance));
+        self.resolve_subtype_changes(&subtype_changes);
+    }
+
+    /// If `record` is a PTR record of a subtype of a type in `watched`, and the
+    /// cache has it, returns (service type, instance, whether the cached record
+    /// is live, i.e. does not expire soon).
+    fn watched_subtype_ptr(
+        &self,
+        watched: &HashSet<String>,
+        record: &DnsRecordBox,
+        now: Instant,
+    ) -> Option<(String, String, bool)> {
+        if watched.is_empty() || record.get_type() != RRType::PTR {
+            return None;
+        }
+        let (ty, Some(_)) = split_sub_domain(record.get_name()) else {
+            return None;
+        };
+        if !watched.contains(ty) {
+            return None;
+        }
+        let instance = record.any().downcast_ref::<DnsPointer>()?.alias();
+        let cached = self
+            .cache
+            .get_ptr(record.get_name())?
+            .iter()
+            .find(|r| r.record.matches(record.as_ref()))?;
+        Some((
+            ty.to_string(),
+            instance.to_string(),
+            !cached.record.expires_soon(now),
+        ))
+    }
+
+    /// Sends a new `ServiceResolved` with updated `live_subtypes` to each browse
+    /// that asked for subtypes, for each (service type, instance) in `changes`
+    /// whose subtypes changed.
+    fn resolve_subtype_changes(&mut self, changes: &HashSet<(String, String)>) {
+        if changes.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut deliver = Vec::new();
+        for browsed in self.service_queriers.keys() {
+            if !self.wants_subtypes(browsed) {
+                continue;
+            }
+            let primary_type = split_sub_domain(browsed).0;
+            for (ty, instance) in changes {
+                if ty != primary_type {
+                    continue;
+                }
+
+                // Only an instance that this browse currently lists.
+                let listed = self.cache.get_ptr(browsed).is_some_and(|records| {
+                    records.iter().any(|r| {
+                        !r.record.expires_soon(now)
+                            && r.record
+                                .any()
+                                .downcast_ref::<DnsPointer>()
+                                .is_some_and(|ptr| ptr.alias() == instance)
+                    })
+                });
+                if !listed {
+                    continue;
+                }
+
+                match self.resolve_service_from_cache(browsed, instance) {
+                    Ok(resolved) if resolved.is_valid() => {
+                        debug!(
+                            "subtypes changed for {instance}: {:?}",
+                            resolved.live_subtypes
+                        );
+                        deliver.push((
+                            browsed.clone(),
+                            ServiceEvent::ServiceResolved(Box::new(resolved)),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (browsed, event) in deliver {
+            self.push_service(&browsed, event);
+        }
     }
 
     fn conflict_handler(&mut self, msg: &DnsIncoming, if_index: u32) {
@@ -4299,6 +4494,28 @@ impl Zeroconf {
         self.add_timer(next_time);
     }
 
+    /// Evicts expired PTR, SRV and TXT records from the cache, and notifies
+    /// service listeners.
+    fn evict_expired_services(&mut self, now: Instant) {
+        // Read before eviction removes them.
+        let subtype_changes = if self.subtype_watched_types().is_empty() {
+            HashSet::new()
+        } else {
+            self.cache.expired_subtype_ptrs(now)
+        };
+
+        let expired_services = self.cache.evict_expired_services(now);
+        if !expired_services.is_empty() {
+            debug!(
+                "run: send {} service removal to listeners",
+                expired_services.len()
+            );
+            self.notify_service_removal(expired_services);
+        }
+
+        self.resolve_subtype_changes(&subtype_changes);
+    }
+
     /// Sends service removal event to listeners for expired service records.
     /// `expired`: map of service type domain to set of instance names.
     fn notify_service_removal(&mut self, expired: HashMap<String, HashSet<String>>) {
@@ -4325,8 +4542,8 @@ impl Zeroconf {
     fn exec_command(&mut self, command: Command, repeating: bool) {
         trace!("exec_command: {:?} repeating: {}", command, repeating);
         match command {
-            Command::Browse(ty, next_delay, cache_only, listener) => {
-                self.exec_command_browse(repeating, ty, next_delay, cache_only, listener);
+            Command::Browse(ty, next_delay, cache_only, listener, options) => {
+                self.exec_command_browse(repeating, ty, next_delay, cache_only, listener, options);
             }
 
             Command::ResolveHostname(hostname, next_delay, listener, timeout) => {
@@ -4466,6 +4683,7 @@ impl Zeroconf {
         next_delay: u32,
         cache_only: bool,
         listener: Sender<ServiceEvent>,
+        options: BrowseOptions,
     ) {
         let pretty_addrs: Vec<String> = self
             .my_intfs
@@ -4491,6 +4709,7 @@ impl Zeroconf {
             //
             // If there is already a `listener`, it will be updated, i.e. overwritten.
             self.service_queriers.insert(ty.clone(), listener.clone());
+            self.browse_options.insert(ty.clone(), options.clone());
             let now = Instant::now();
             self.query_cache_for_service(&ty, &listener, now);
             if !self.service_live(&ty, &listener) {
@@ -4519,7 +4738,7 @@ impl Zeroconf {
                 fastrand::u64(INITIAL_QUERY_DELAY_MIN_MILLIS..INITIAL_QUERY_DELAY_MAX_MILLIS);
             self.add_retransmission(
                 now + Duration::from_millis(jitter),
-                Command::Browse(ty, 1, cache_only, listener),
+                Command::Browse(ty, 1, cache_only, listener, options),
             );
             return;
         }
@@ -4533,7 +4752,10 @@ impl Zeroconf {
         let next_time = now + Duration::from_millis((next_delay * 1000) as u64);
         let max_delay = 60 * 60;
         let delay = cmp::min(next_delay * 2, max_delay);
-        self.add_retransmission(next_time, Command::Browse(ty, delay, cache_only, listener));
+        self.add_retransmission(
+            next_time,
+            Command::Browse(ty, delay, cache_only, listener, options),
+        );
     }
 
     fn exec_command_resolve_hostname(
@@ -5062,6 +5284,57 @@ fn answer_hostname_question(
     }
 }
 
+/// Options for [`ServiceDaemon::browse_with`].
+///
+/// The default options make a browse that works like [`ServiceDaemon::browse`].
+///
+/// # Examples
+///
+/// ```
+/// use mdns_sd::BrowseOptions;
+///
+/// let options = BrowseOptions::new().with_live_subtypes(true);
+/// assert!(options.live_subtypes());
+/// assert!(!BrowseOptions::default().live_subtypes());
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BrowseOptions {
+    live_subtypes: bool,
+}
+
+impl BrowseOptions {
+    /// Creates the default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether to report the subtypes of each instance.
+    ///
+    /// When set, each [`ServiceEvent::ServiceResolved`] of this browse fills in
+    /// [`ResolvedService::live_subtypes`] with the subtypes of the instance's
+    /// primary service type that are currently cached for it, for example
+    /// `_printer._sub._http._tcp.local.`. When a subtype is withdrawn (a goodbye)
+    /// or expires, a new `ServiceResolved` reports the set without it.
+    ///
+    /// Limitation: DNS has no query for "all subtypes of a service type", so
+    /// the set has only the subtypes received so far. They come from
+    /// announcements, or from responders that add subtype PTR records.
+    ///
+    /// Default: `false`.
+    pub fn with_live_subtypes(mut self, enable: bool) -> Self {
+        self.live_subtypes = enable;
+        self
+    }
+
+    /// Returns whether to report the subtypes of each instance.
+    ///
+    /// See [`with_live_subtypes`](Self::with_live_subtypes).
+    pub fn live_subtypes(&self) -> bool {
+        self.live_subtypes
+    }
+}
+
 /// All possible events sent to the client from the daemon
 /// regarding service discovery.
 #[derive(Clone, Debug)]
@@ -5159,8 +5432,8 @@ pub struct DnsNameChange {
 /// Commands supported by the daemon
 #[derive(Debug)]
 enum Command {
-    /// Browsing for a service type (ty_domain, next_time_delay_in_seconds, channel::sender)
-    Browse(String, u32, bool, Sender<ServiceEvent>),
+    /// Browsing for a service type (ty_domain, next_time_delay_in_seconds, cache_only, channel::sender, options)
+    Browse(String, u32, bool, Sender<ServiceEvent>, BrowseOptions),
 
     /// Resolve a hostname to IP addresses.
     ResolveHostname(String, u32, Sender<HostnameResolutionEvent>, Option<u64>), // (hostname, next_time_delay_in_seconds, sender, timeout_in_milliseconds)
@@ -5215,7 +5488,7 @@ enum Command {
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Browse(_, _, _, _) => write!(f, "Command Browse"),
+            Self::Browse(..) => write!(f, "Command Browse"),
             Self::ResolveHostname(_, _, _, _) => write!(f, "Command ResolveHostname"),
             Self::Exit(_) => write!(f, "Command Exit"),
             Self::GetStatus(_) => write!(f, "Command GetStatus"),
@@ -6040,8 +6313,8 @@ mod tests {
         check_service_name_length, hostname_change, ip_address_rr_type, is_off_link_unicast,
         is_own_address, my_ip_interfaces, name_change, new_multicast_socket,
         resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name, valid_ip_on_intf,
-        DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection, MyIntf, SendConfig,
-        ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6,
+        BrowseOptions, DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection,
+        MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6,
         INITIAL_QUERY_DELAY_MAX_MILLIS, INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6,
         MAX_PKT_DEFAULT, MDNS_PORT, MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY,
         SHARED_RESPONSE_DELAY_MAX_MILLIS, SHARED_RESPONSE_DELAY_MIN_MILLIS,
@@ -9924,7 +10197,13 @@ mod tests {
         zc.service_queriers.insert(ty.to_string(), sender.clone());
         zc.add_retransmission(
             Instant::now() + Duration::from_secs(60),
-            super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
+            super::Command::Browse(
+                ty.to_string(),
+                1,
+                false,
+                sender.clone(),
+                super::BrowseOptions::default(),
+            ),
         );
         for i in 0..10 {
             sender
@@ -9941,12 +10220,13 @@ mod tests {
                 port: 80,
                 addresses: HashSet::new(),
                 txt_properties: crate::TxtProperties::new(),
+                live_subtypes: HashSet::new(),
             })),
         );
         assert!(!zc.service_queriers.contains_key(ty));
         assert!(!zc.retransmissions.iter().any(|r| matches!(
             &r.command,
-            super::Command::Browse(t, _, _, _) if t == ty
+            super::Command::Browse(t, ..) if t == ty
         )));
         assert_eq!(receiver.len(), 10);
         zc.push_service(
@@ -10017,7 +10297,14 @@ mod tests {
         zc.service_queriers
             .insert(ty.to_string(), new_sender.clone());
         let retrans_before = zc.retransmissions.len();
-        zc.exec_command_browse(true, ty.to_string(), 1, false, old_sender.clone());
+        zc.exec_command_browse(
+            true,
+            ty.to_string(),
+            1,
+            false,
+            old_sender.clone(),
+            BrowseOptions::default(),
+        );
         assert!(zc
             .service_queriers
             .get(ty)
@@ -10064,11 +10351,18 @@ mod tests {
         }
         assert_eq!(zc.cache.get_ptr(ty).map(|v| v.len()).unwrap_or(0), 12);
         let (sender, receiver) = flume::bounded(10);
-        zc.exec_command_browse(false, ty.to_string(), 1, false, sender);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::default(),
+        );
         assert!(!zc.service_queriers.contains_key(ty));
         assert!(!zc.retransmissions.iter().any(|r| matches!(
             &r.command,
-            super::Command::Browse(t, _, _, _) if t == ty
+            super::Command::Browse(t, ..) if t == ty
         )));
         assert_eq!(receiver.len(), 10);
         match receiver.try_recv().unwrap() {
@@ -10212,6 +10506,271 @@ mod tests {
         }
     }
 
+    /// The loopback interface index and id, for feeding responses into
+    /// `handle_response` in the subtype tests below.
+    fn loopback_interface() -> (u32, InterfaceId) {
+        let index = my_ip_interfaces(true)
+            .into_iter()
+            .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .index
+            .unwrap();
+        let interface_id = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        (index, interface_id)
+    }
+
+    /// Feeds a response into `zc` with a PTR record of `ttl` seconds for each
+    /// `(name, ttl)` in `ptrs`, all pointing to `instance`. With `with_records`,
+    /// it also has the SRV, TXT and A records of the instance.
+    fn receive_ptrs(
+        zc: &mut super::Zeroconf,
+        ptrs: &[(&str, u32)],
+        instance: &str,
+        with_records: bool,
+    ) {
+        let host = "subtype-host.local.";
+        let (index, interface_id) = loopback_interface();
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        for (name, ttl) in ptrs {
+            out.add_answer_record(DnsPointer::new(
+                name,
+                RRType::PTR,
+                CLASS_IN,
+                *ttl,
+                instance.to_string(),
+            ));
+        }
+        if with_records {
+            out.add_answer_record(DnsSrv::new(
+                instance,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                4500,
+                0,
+                0,
+                8080,
+                host.to_string(),
+            ));
+            out.add_answer_record(DnsTxt::new(
+                instance,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                4500,
+                vec![0],
+            ));
+            out.add_answer_record(DnsAddress::new(
+                host,
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                4500,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                interface_id.clone(),
+            ));
+        }
+        for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+            let msg = DnsIncoming::new(packet, interface_id.clone()).unwrap();
+            zc.handle_response(msg, index);
+        }
+    }
+
+    /// Returns the `live_subtypes` of each `ServiceResolved` in `receiver`.
+    fn resolved_subtypes(receiver: &flume::Receiver<ServiceEvent>) -> Vec<HashSet<String>> {
+        receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                ServiceEvent::ServiceResolved(info) => Some(info.live_subtypes),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn subtypes(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// Browsing a service type with `with_live_subtypes` reports all subtypes of an
+    /// instance, and browsing without it reports none (issue #574).
+    #[test]
+    fn test_browse_with_subtypes_reports_live_subtypes() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_live._tcp.local.";
+        let sub_a = "_a._sub._live._tcp.local.";
+        let sub_b = "_b._sub._live._tcp.local.";
+        let instance = "i0._live._tcp.local.";
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+
+        receive_ptrs(
+            &mut zc,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 4500)],
+            instance,
+            true,
+        );
+        let resolved = resolved_subtypes(&receiver);
+        assert_eq!(resolved.last(), Some(&subtypes(&[sub_a, sub_b])));
+
+        // Browsing again without the option replaces it: the instance resolved
+        // from the cache has no subtypes.
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::default(),
+        );
+        assert_eq!(resolved_subtypes(&receiver), vec![HashSet::new()]);
+
+        // And a cache browse with the option reports them again.
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            true,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+        assert_eq!(
+            resolved_subtypes(&receiver),
+            vec![subtypes(&[sub_a, sub_b])]
+        );
+    }
+
+    /// A goodbye for one subtype removes it from `live_subtypes` with a new
+    /// `ServiceResolved`, and announcing it again before it expires restores it.
+    #[test]
+    fn test_browse_with_subtypes_goodbye() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_bye._tcp.local.";
+        let sub_a = "_a._sub._bye._tcp.local.";
+        let sub_b = "_b._sub._bye._tcp.local.";
+        let instance = "i0._bye._tcp.local.";
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+        // A browse of a subtype without the option gets no update.
+        let (plain_sender, plain_receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            sub_b.to_string(),
+            1,
+            false,
+            plain_sender,
+            BrowseOptions::default(),
+        );
+
+        receive_ptrs(
+            &mut zc,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 4500)],
+            instance,
+            true,
+        );
+        assert_eq!(
+            resolved_subtypes(&receiver).last(),
+            Some(&subtypes(&[sub_a, sub_b]))
+        );
+        assert_eq!(resolved_subtypes(&plain_receiver), vec![HashSet::new()]);
+
+        // A goodbye: TTL 0 on the wire, cached with TTL 1.
+        receive_ptrs(&mut zc, &[(sub_a, 0)], instance, false);
+        assert_eq!(resolved_subtypes(&receiver), vec![subtypes(&[sub_b])]);
+        assert!(resolved_subtypes(&plain_receiver).is_empty());
+
+        // The same goodbye again changes nothing.
+        receive_ptrs(&mut zc, &[(sub_a, 0)], instance, false);
+        assert!(resolved_subtypes(&receiver).is_empty());
+
+        // Announced again before the goodbye expires.
+        receive_ptrs(&mut zc, &[(sub_a, 4500)], instance, false);
+        assert_eq!(
+            resolved_subtypes(&receiver),
+            vec![subtypes(&[sub_a, sub_b])]
+        );
+        assert!(resolved_subtypes(&plain_receiver).is_empty());
+    }
+
+    /// When a subtype PTR expires, a new `ServiceResolved` reports the instance
+    /// without that subtype. A goodbye already reported is not reported again
+    /// when it expires.
+    #[test]
+    fn test_browse_with_subtypes_expiry() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_expire._tcp.local.";
+        let sub_a = "_a._sub._expire._tcp.local.";
+        let sub_b = "_b._sub._expire._tcp.local.";
+        let sub_c = "_c._sub._expire._tcp.local.";
+        let instance = "i0._expire._tcp.local.";
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+
+        receive_ptrs(
+            &mut zc,
+            &[(ty, 4500), (sub_a, 120), (sub_b, 4500), (sub_c, 4500)],
+            instance,
+            true,
+        );
+        assert_eq!(
+            resolved_subtypes(&receiver).last(),
+            Some(&subtypes(&[sub_a, sub_b, sub_c]))
+        );
+
+        // A goodbye for `sub_c`, reported at once.
+        receive_ptrs(&mut zc, &[(sub_c, 0)], instance, false);
+        assert_eq!(
+            resolved_subtypes(&receiver),
+            vec![subtypes(&[sub_a, sub_b])]
+        );
+
+        // Longer than the TTL of `sub_a`, shorter than the others.
+        zc.cache.age_records(Duration::from_secs(200));
+        zc.evict_expired_services(Instant::now());
+
+        let events: Vec<ServiceEvent> = receiver.try_iter().collect();
+        let resolved: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServiceEvent::ServiceResolved(info) => Some(info.live_subtypes.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved, vec![subtypes(&[sub_b])]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ServiceEvent::ServiceRemoved(..))),
+            "the instance is still there: {:?}",
+            events
+        );
+        assert!(zc.cache.get_ptr(sub_a).is_none());
+        assert!(zc.cache.get_ptr(sub_c).is_none());
+    }
+
     #[test]
     fn test_retransmission_overflow_terminates() {
         let mut zc = new_test_zeroconf();
@@ -10224,7 +10783,14 @@ mod tests {
                 .unwrap();
         }
         let retrans_before = zc.retransmissions.len();
-        zc.exec_command_browse(true, ty.to_string(), 1, false, sender.clone());
+        zc.exec_command_browse(
+            true,
+            ty.to_string(),
+            1,
+            false,
+            sender.clone(),
+            BrowseOptions::default(),
+        );
         assert!(!zc.service_queriers.contains_key(ty));
         assert_eq!(zc.retransmissions.len(), retrans_before);
         assert_eq!(receiver.len(), 10);
@@ -10324,7 +10890,13 @@ mod tests {
         zc.service_queriers.insert(ty.to_string(), sender.clone());
         zc.add_retransmission(
             Instant::now() + Duration::from_secs(60),
-            super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
+            super::Command::Browse(
+                ty.to_string(),
+                1,
+                false,
+                sender.clone(),
+                super::BrowseOptions::default(),
+            ),
         );
         for i in 0..10 {
             let _ = sender.try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")));
@@ -10333,7 +10905,7 @@ mod tests {
         assert!(!zc.service_queriers.contains_key(ty));
         assert!(!zc.retransmissions.iter().any(|r| matches!(
             &r.command,
-            super::Command::Browse(t, _, _, _) if t == ty
+            super::Command::Browse(t, ..) if t == ty
         )));
         drop(sender);
         while receiver.try_recv().is_ok() {}
@@ -10410,20 +10982,34 @@ mod tests {
         let ty = "_replace._tcp.local.";
         let (sender_a, receiver_a) = flume::bounded(10);
         let probe_a = sender_a.clone();
-        zc.exec_command_browse(false, ty.to_string(), 1, false, sender_a);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender_a,
+            BrowseOptions::default(),
+        );
         assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_a));
         assert!(zc.retransmissions.iter().any(|r| matches!(
             &r.command,
-            super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
+            super::Command::Browse(t, _, _, s, _) if t == ty && s.same_channel(&probe_a)
         )));
 
         let (sender_b, receiver_b) = flume::bounded(10);
         let probe_b = sender_b.clone();
-        zc.exec_command_browse(false, ty.to_string(), 1, false, sender_b);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender_b,
+            BrowseOptions::default(),
+        );
         assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
         assert!(!zc.retransmissions.iter().any(|r| matches!(
             &r.command,
-            super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
+            super::Command::Browse(t, _, _, s, _) if t == ty && s.same_channel(&probe_a)
         )));
         drop(probe_a);
         while receiver_a.try_recv().is_ok() {}
@@ -10432,7 +11018,14 @@ mod tests {
             Err(flume::TryRecvError::Disconnected)
         ));
 
-        zc.exec_command_browse(true, ty.to_string(), 1, false, probe_b.clone());
+        zc.exec_command_browse(
+            true,
+            ty.to_string(),
+            1,
+            false,
+            probe_b.clone(),
+            BrowseOptions::default(),
+        );
         assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
         assert!(matches!(
             receiver_b.try_recv(),
