@@ -3331,9 +3331,16 @@ impl Zeroconf {
 
     /// Creates a `ResolvedService` from the cache.
     ///
-    /// `browsed` is the name being browsed: a service type, or a subtype of one.
-    /// The result answers that browse only: the subtype is set only when a
-    /// subtype is browsed, and it is always that subtype.
+    /// `browsed` is the name being browsed: a service type `T`, or one of its
+    /// subtypes `S`. The result answers that browse only:
+    ///
+    /// | Browsed             | `ty_domain` | `sub_ty_domain` |
+    /// |---------------------|-------------|-----------------|
+    /// | `T`                 | `T`         | `None`          |
+    /// | `S` (`_x._sub.T`)   | `T`         | `S`             |
+    ///
+    /// If the same instance is found by browsing `T` and `S2`, each browse gets
+    /// its own `ResolvedService`.
     fn resolve_service_from_cache(&self, browsed: &str, fullname: &str) -> Result<ResolvedService> {
         let now = Instant::now();
         let (ty_domain, sub_ty_domain) = split_sub_domain(browsed);
