@@ -3339,8 +3339,7 @@ impl Zeroconf {
     /// | `T`                 | `T`         | `None`          |
     /// | `S` (`_x._sub.T`)   | `T`         | `S`             |
     ///
-    /// If the same instance is found by browsing `T` and `S2`, each browse gets
-    /// its own `ResolvedService`.
+    /// If the same instance is found by browsing `S2`, each browse gets its own `ResolvedService`.
     fn resolve_service_from_cache(&self, browsed: &str, fullname: &str) -> Result<ResolvedService> {
         let now = Instant::now();
         let (ty_domain, sub_ty_domain) = split_sub_domain(browsed);

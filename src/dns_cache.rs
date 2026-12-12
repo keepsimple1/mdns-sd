@@ -420,8 +420,8 @@ impl DnsCache {
             });
         }
 
-        // Don't keep empty PTR entries, e.g. for subtypes that rotate their names.
-        // This also drops the ones emptied by `remove`.
+        // Remove PTR names that have no records left. Otherwise the cache keeps a key
+        // for every name it has ever seen, which would grow without bound.
         self.ptr.retain(|_, records| !records.is_empty());
 
         expired_instances
