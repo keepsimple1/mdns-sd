@@ -1037,7 +1037,8 @@ fn subtype() {
                             info.get_subtype()
                         );
                         assert_eq!(fullname.as_str(), info.get_fullname());
-                        assert_eq!(ty_domain, info.ty_domain);
+                        assert_eq!(*domain, info.ty_domain);
+                        assert_eq!(ty_domain, info.get_primary_type());
 
                         // The subtype is reported only when the subtype was browsed.
                         let expected_subtype =

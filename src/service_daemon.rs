@@ -3334,17 +3334,19 @@ impl Zeroconf {
     /// `browsed` is the name being browsed: a service type `T`, or one of its
     /// subtypes `S`. The result answers that browse only:
     ///
-    /// | Browsed             | `ty_domain` | `sub_ty_domain` |
-    /// |---------------------|-------------|-----------------|
-    /// | `T`                 | `T`         | `None`          |
-    /// | `S` (`_x._sub.T`)   | `T`         | `S`             |
+    /// | Browsed             | `ty_domain` | `sub_ty_domain` | `get_primary_type()` |
+    /// |---------------------|-------------|-----------------|----------------------|
+    /// | `T`                 | `T`         | `None`          | `T`                  |
+    /// | `S` (`_x._sub.T`)   | `S`         | `Some(S)`       | `T`                  |
     ///
-    /// If the same instance is found by browsing `S2`, each browse gets its own `ResolvedService`.
+    /// `ty_domain` is the browsed name, the same name that `ServiceFound` and
+    /// `ServiceRemoved` carry. If the same instance is also found by browsing
+    /// another name, that browse gets its own `ResolvedService`.
     fn resolve_service_from_cache(&self, browsed: &str, fullname: &str) -> Result<ResolvedService> {
         let now = Instant::now();
-        let (ty_domain, sub_ty_domain) = split_sub_domain(browsed);
+        let (_, sub_ty_domain) = split_sub_domain(browsed);
         let mut resolved_service = ResolvedService {
-            ty_domain: ty_domain.to_string(),
+            ty_domain: browsed.to_string(),
             sub_ty_domain: sub_ty_domain.map(str::to_string),
             fullname: fullname.to_string(),
             host: String::new(),
@@ -10122,8 +10124,7 @@ mod tests {
 
     /// A `ResolvedService` answers the name that was browsed (issue #574):
     /// browsing the service type reports no subtype, and browsing a subtype
-    /// reports the service type plus that subtype, even when the instance has
-    /// other subtypes too.
+    /// reports that subtype, even when the instance has other subtypes too.
     #[test]
     fn test_resolved_service_answers_the_browsed_name() {
         let mut zc = new_test_zeroconf();
@@ -10201,7 +10202,8 @@ mod tests {
 
             let expected_sub = (browsed != ty).then_some(browsed);
             assert_eq!(resolved.get_fullname(), instance);
-            assert_eq!(resolved.ty_domain, ty, "browsing {browsed}");
+            assert_eq!(resolved.ty_domain, browsed, "browsing {browsed}");
+            assert_eq!(resolved.get_primary_type(), ty, "browsing {browsed}");
             assert_eq!(
                 resolved.get_subtype().as_deref(),
                 expected_sub,
