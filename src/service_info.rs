@@ -1542,7 +1542,7 @@ pub(crate) fn is_unicast_link_local(addr: &Ipv6Addr) -> bool {
 pub struct ResolvedService {
     /// Service type and domain. For example, "_http._tcp.local."
     ///
-    /// This is the service type even when a subtype was browsed.
+    /// This is the primary service type even when a subtype was browsed.
     pub ty_domain: String,
 
     /// Optional service subtype and domain.
@@ -1552,7 +1552,7 @@ pub struct ResolvedService {
     /// For example, "_printer._sub._http._tcp.local."
     ///
     /// Set only when a subtype was browsed, and then it is that subtype. When the
-    /// service type itself was browsed, it is `None`, even if the instance also
+    /// primary service type was browsed, it is `None`, even if the instance also
     /// has subtypes.
     pub sub_ty_domain: Option<String>,
 
