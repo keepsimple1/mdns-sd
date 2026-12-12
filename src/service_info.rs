@@ -1540,7 +1540,11 @@ pub(crate) fn is_unicast_link_local(addr: &Ipv6Addr) -> bool {
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub struct ResolvedService {
-    /// Service type and domain. For example, "_http._tcp.local."
+    /// The browsed name: a service type and domain, for example "_http._tcp.local.",
+    /// or a subtype, for example "_printer._sub._http._tcp.local.".
+    ///
+    /// When browsing a subtype, use [`get_primary_type`](Self::get_primary_type) to get
+    /// the primary service type without the subtype.
     pub ty_domain: String,
 
     /// Optional service subtype and domain.
@@ -1548,6 +1552,10 @@ pub struct ResolvedService {
     /// See RFC6763 section 7.1 about "Subtypes":
     /// <https://datatracker.ietf.org/doc/html/rfc6763#section-7.1>
     /// For example, "_printer._sub._http._tcp.local."
+    ///
+    /// Set only when a subtype was browsed, and then it is that subtype, the same as
+    /// `ty_domain`. When the primary service type was browsed, it is `None`, even if
+    /// the instance also has subtypes.
     pub sub_ty_domain: Option<String>,
 
     /// Full name of the service. For example, "my-service._http._tcp.local."
@@ -1583,6 +1591,15 @@ impl ResolvedService {
     #[inline]
     pub const fn get_subtype(&self) -> &Option<String> {
         &self.sub_ty_domain
+    }
+
+    /// Returns the primary service type, without a subtype.
+    ///
+    /// For example, "_http._tcp.local." both when "_http._tcp.local." and when
+    /// "_printer._sub._http._tcp.local." was browsed.
+    #[inline]
+    pub fn get_primary_type(&self) -> &str {
+        split_sub_domain(&self.ty_domain).0
     }
 
     /// Returns the fullname of the service.

@@ -3330,34 +3330,30 @@ impl Zeroconf {
     }
 
     /// Creates a `ResolvedService` from the cache.
-    fn resolve_service_from_cache(
-        &self,
-        ty_domain: &str,
-        fullname: &str,
-    ) -> Result<ResolvedService> {
+    ///
+    /// `browsed` is the name being browsed: a service type `T`, or one of its
+    /// subtypes `S`. The result answers that browse only:
+    ///
+    /// | Browsed             | `ty_domain` | `sub_ty_domain` | `get_primary_type()` |
+    /// |---------------------|-------------|-----------------|----------------------|
+    /// | `T`                 | `T`         | `None`          | `T`                  |
+    /// | `S` (`_x._sub.T`)   | `S`         | `Some(S)`       | `T`                  |
+    ///
+    /// `ty_domain` is the browsed name, the same name that `ServiceFound` and
+    /// `ServiceRemoved` carry. If the same instance is also found by browsing
+    /// another name, that browse gets its own `ResolvedService`.
+    fn resolve_service_from_cache(&self, browsed: &str, fullname: &str) -> Result<ResolvedService> {
         let now = Instant::now();
+        let (_, sub_ty_domain) = split_sub_domain(browsed);
         let mut resolved_service = ResolvedService {
-            ty_domain: ty_domain.to_string(),
-            sub_ty_domain: None,
+            ty_domain: browsed.to_string(),
+            sub_ty_domain: sub_ty_domain.map(str::to_string),
             fullname: fullname.to_string(),
             host: String::new(),
             port: 0,
             addresses: HashSet::new(),
             txt_properties: TxtProperties::new(),
         };
-
-        // Be sure setting `subtype` if available even when querying for the parent domain.
-        if let Some(subtype) = self.cache.get_subtype(fullname) {
-            trace!(
-                "ty_domain: {} found subtype {} for instance: {}",
-                ty_domain,
-                subtype,
-                fullname
-            );
-            if resolved_service.sub_ty_domain.is_none() {
-                resolved_service.sub_ty_domain = Some(subtype.to_string());
-            }
-        }
 
         // resolve SRV record
         if let Some(records) = self.cache.get_srv(fullname) {
@@ -10114,10 +10110,106 @@ mod tests {
             zc.handle_response(msg, index);
         }
 
-        assert_eq!(
-            zc.cache.get_subtype(instance).map(String::as_str),
-            Some(sub)
-        );
+        let cached: Vec<&str> = zc
+            .cache
+            .get_ptr(sub)
+            .expect("the subtype PTR is cached")
+            .iter()
+            .filter_map(|r| r.record.any().downcast_ref::<DnsPointer>())
+            .map(|ptr| ptr.alias())
+            .collect();
+        assert_eq!(cached, vec![instance]);
+        assert_eq!(zc.cache.subtype_count(), 1);
+    }
+
+    /// A `ResolvedService` answers the name that was browsed (issue #574):
+    /// browsing the service type reports no subtype, and browsing a subtype
+    /// reports that subtype, even when the instance has other subtypes too.
+    #[test]
+    fn test_resolved_service_answers_the_browsed_name() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_answer._tcp.local.";
+        let sub_a = "_a._sub._answer._tcp.local.";
+        let sub_b = "_b._sub._answer._tcp.local.";
+        let instance = "i0._answer._tcp.local.";
+        let host = "answer-host.local.";
+
+        let mut receivers = Vec::new();
+        for browsed in [ty, sub_a, sub_b] {
+            let (sender, receiver) = flume::bounded(10);
+            zc.service_queriers.insert(browsed.to_string(), sender);
+            receivers.push((browsed, receiver));
+        }
+
+        let index = my_ip_interfaces(true)
+            .into_iter()
+            .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .index
+            .unwrap();
+        let interface_id = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+
+        // The instance has two subtypes, announced in one packet.
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        for name in [ty, sub_a, sub_b] {
+            out.add_answer_record(DnsPointer::new(
+                name,
+                RRType::PTR,
+                CLASS_IN,
+                4500,
+                instance.to_string(),
+            ));
+        }
+        out.add_answer_record(DnsSrv::new(
+            instance,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            0,
+            0,
+            8080,
+            host.to_string(),
+        ));
+        out.add_answer_record(DnsTxt::new(
+            instance,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            4500,
+            vec![0],
+        ));
+        out.add_answer_record(DnsAddress::new(
+            host,
+            RRType::A,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            interface_id.clone(),
+        ));
+        for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+            let msg = DnsIncoming::new(packet, interface_id.clone()).unwrap();
+            zc.handle_response(msg, index);
+        }
+
+        for (browsed, receiver) in receivers {
+            let resolved = receiver
+                .try_iter()
+                .find_map(|event| match event {
+                    ServiceEvent::ServiceResolved(info) => Some(info),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no ServiceResolved for {}", browsed));
+
+            let expected_sub = (browsed != ty).then_some(browsed);
+            assert_eq!(resolved.get_fullname(), instance);
+            assert_eq!(resolved.ty_domain, browsed, "browsing {browsed}");
+            assert_eq!(resolved.get_primary_type(), ty, "browsing {browsed}");
+            assert_eq!(
+                resolved.get_subtype().as_deref(),
+                expected_sub,
+                "browsing {browsed}"
+            );
+        }
     }
 
     #[test]
