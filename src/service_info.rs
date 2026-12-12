@@ -1543,10 +1543,8 @@ pub struct ResolvedService {
     /// The browsed name: a service type and domain, for example "_http._tcp.local.",
     /// or a subtype, for example "_printer._sub._http._tcp.local.".
     ///
-    /// It is the same name that [`ServiceEvent::ServiceFound`](crate::ServiceEvent::ServiceFound)
-    /// and [`ServiceEvent::ServiceRemoved`](crate::ServiceEvent::ServiceRemoved) carry for this
-    /// browse. Use [`get_primary_type`](Self::get_primary_type) for the service type without
-    /// the subtype.
+    /// When browsing a subtype, use [`get_primary_type`](Self::get_primary_type) to get
+    /// the primary service type without the subtype.
     pub ty_domain: String,
 
     /// Optional service subtype and domain.
