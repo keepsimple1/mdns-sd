@@ -140,15 +140,15 @@ impl DnsCache {
             .collect()
     }
 
-    /// Returns `(service type, instance)` for each subtype PTR record that has
-    /// expired at `now` and was not a goodbye (TTL 1).
+    /// Returns `(primary service type, instance)` for each subtype PTR record that
+    /// has expired at `now` and was not a goodbye (TTL 1).
     ///
     /// Call this before [`evict_expired_services`](Self::evict_expired_services).
     /// A goodbye is reported when it is received, so it is left out here.
     pub(crate) fn expired_subtype_ptrs(&self, now: Instant) -> HashSet<(String, String)> {
         let mut expired = HashSet::new();
         for (name, records) in self.ptr.iter() {
-            let (ty_domain, Some(_)) = split_sub_domain(name) else {
+            let (primary_type, Some(_)) = split_sub_domain(name) else {
                 continue;
             };
             for r in records {
@@ -157,7 +157,7 @@ impl DnsCache {
                     continue;
                 }
                 if let Some(ptr) = r.record.any().downcast_ref::<DnsPointer>() {
-                    expired.insert((ty_domain.to_string(), ptr.alias().to_string()));
+                    expired.insert((primary_type.to_string(), ptr.alias().to_string()));
                 }
             }
         }
