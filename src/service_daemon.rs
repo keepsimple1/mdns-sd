@@ -5309,19 +5309,16 @@ impl BrowseOptions {
         Self::default()
     }
 
-    /// Sets whether to report the subtypes of each instance.
+    /// Sets whether to report the subtypes of each instance. Default is `false`.
     ///
-    /// When set, each [`ServiceEvent::ServiceResolved`] of this browse fills in
+    /// When enabled, each [`ServiceEvent::ServiceResolved`] of this browse fills in
     /// [`ResolvedService::live_subtypes`] with the subtypes of the instance's
-    /// primary service type that are currently cached for it, for example
-    /// `_printer._sub._http._tcp.local.`. When a subtype is withdrawn (a goodbye)
-    /// or expires, a new `ServiceResolved` reports the set without it.
+    /// primary service type that are currently cached for it. When a subtype is
+    /// withdrawn (a goodbye) or expires, a new `ServiceResolved` is sent with
+    /// that subtype removed.
     ///
-    /// Limitation: DNS has no query for "all subtypes of a service type", so
-    /// the set has only the subtypes received so far. They come from
-    /// announcements, or from responders that add subtype PTR records.
-    ///
-    /// Default: `false`.
+    /// Note: when this browse is for a subtype and this option is enabled, the subtypes
+    /// of the primary service type are also reported.
     pub fn with_live_subtypes(mut self, enable: bool) -> Self {
         self.live_subtypes = enable;
         self
