@@ -595,6 +595,7 @@ impl ServiceInfo {
             port: self.port,
             addresses,
             txt_properties: self.txt_properties,
+            live_subtypes: HashSet::new(),
         }
     }
 
@@ -1576,6 +1577,18 @@ pub struct ResolvedService {
 
     /// Properties of the service, decoded from TXT record.
     pub txt_properties: TxtProperties,
+
+    /// The subtypes that the instance currently has, for example
+    /// "_printer._sub._http._tcp.local.".
+    ///
+    /// Filled in only when browsing with
+    /// [`BrowseOptions::with_live_subtypes`](crate::BrowseOptions::with_live_subtypes),
+    /// and empty otherwise.
+    ///
+    /// This set has only the subtypes received so far, and a new ResolvedService may be
+    /// sent when a new subtype is discovered or an existing subtype is removed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub live_subtypes: HashSet<String>,
 }
 
 impl ResolvedService {
@@ -2482,9 +2495,37 @@ mod tests {
                 port: 1234,
                 addresses,
                 txt_properties: TxtProperties::new(),
+                live_subtypes: HashSet::from(["_printer._sub._http._tcp.local.".to_owned()]),
             };
 
             let json = serde_json::to_value(&service)?;
+
+            let parsed: ResolvedService = serde_json::from_value(json)?;
+
+            assert!(compare(&service, &parsed));
+
+            Ok(())
+        }
+
+        /// JSON written before `live_subtypes` existed still deserializes.
+        #[test]
+        fn test_deserialize_without_live_subtypes() -> Result<(), Box<dyn std::error::Error>> {
+            let service = ResolvedService {
+                ty_domain: "_http._tcp.local.".to_owned(),
+                sub_ty_domain: None,
+                fullname: "example._http._tcp.local.".to_owned(),
+                host: "example.local.".to_owned(),
+                port: 1234,
+                addresses: HashSet::from([ScopedIp::from(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))]),
+                txt_properties: TxtProperties::new(),
+                live_subtypes: HashSet::new(),
+            };
+
+            let mut json = serde_json::to_value(&service)?;
+            json.as_object_mut()
+                .ok_or("not an object")?
+                .remove("live_subtypes")
+                .ok_or("no live_subtypes")?;
 
             let parsed: ResolvedService = serde_json::from_value(json)?;
 
@@ -2501,6 +2542,7 @@ mod tests {
                 && service.port == other.port
                 && service.addresses == other.addresses
                 && service.txt_properties == other.txt_properties
+                && service.live_subtypes == other.live_subtypes
         }
     }
 }

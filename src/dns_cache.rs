@@ -114,6 +114,56 @@ impl DnsCache {
             .sum()
     }
 
+    /// Returns the subtypes (`<sub>._sub.<ty_domain>`) that have a PTR record
+    /// pointing to `instance` that does not expire soon.
+    ///
+    /// A goodbye is cached with TTL 1, so a withdrawn subtype is left out at once.
+    pub(crate) fn live_subtypes(
+        &self,
+        primary_type: &str,
+        instance: &str,
+        now: Instant,
+    ) -> HashSet<String> {
+        self.ptr
+            .iter()
+            .filter(|(name, _)| matches!(split_sub_domain(name), (ty, Some(_subtype)) if ty == primary_type))
+            .filter(|(_, records)| {
+                records.iter().any(|r| {
+                    !r.record.expires_soon(now)
+                        && r.record
+                            .any()
+                            .downcast_ref::<DnsPointer>()
+                            .is_some_and(|ptr| ptr.alias() == instance)
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns `(primary service type, instance)` for each subtype PTR record that
+    /// has expired at `now` and was not a goodbye (TTL 1).
+    ///
+    /// Call this before [`evict_expired_services`](Self::evict_expired_services).
+    /// A goodbye is reported when it is received, so it is left out here.
+    pub(crate) fn expired_subtype_ptrs(&self, now: Instant) -> HashSet<(String, String)> {
+        let mut expired = HashSet::new();
+        for (name, records) in self.ptr.iter() {
+            let (primary_type, Some(_)) = split_sub_domain(name) else {
+                continue;
+            };
+            for r in records {
+                let record = r.record.get_record();
+                if !record.is_expired(now) || record.get_ttl() <= 1 {
+                    continue;
+                }
+                if let Some(ptr) = r.record.any().downcast_ref::<DnsPointer>() {
+                    expired.insert((primary_type.to_string(), ptr.alias().to_string()));
+                }
+            }
+        }
+        expired
+    }
+
     pub(crate) fn get_ptr(&self, ty_domain: &str) -> Option<&Vec<DnsRecordIntf>> {
         self.ptr.get(ty_domain)
     }
