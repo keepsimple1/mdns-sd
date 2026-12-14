@@ -7439,9 +7439,9 @@ mod tests {
         assert!(daemon.delayed_responses.is_empty());
     }
 
-    const PARENT: &str = "_http._tcp.local.";
-    const SUBTYPE: &str = "_printer._sub._http._tcp.local.";
-    const INSTANCE: &str = "printer._http._tcp.local.";
+    const HTTP_SERVICE_TYPE: &str = "_http._tcp.local.";
+    const PRINTER_SUBTYPE: &str = "_printer._sub._http._tcp.local.";
+    const PRINTER_INSTANCE: &str = "printer._http._tcp.local.";
 
     struct SubtypeResponder {
         daemon: super::Zeroconf,
@@ -7459,7 +7459,7 @@ mod tests {
                 .unwrap();
             let interface = InterfaceId::from(intf);
             let mut service = ServiceInfo::new(
-                SUBTYPE,
+                PRINTER_SUBTYPE,
                 "printer",
                 "printer.local.",
                 address,
@@ -7522,7 +7522,7 @@ mod tests {
             .iter()
             .filter_map(|record| record.any().downcast_ref::<DnsPointer>())
             .map(|ptr| {
-                assert_eq!(ptr.alias(), INSTANCE);
+                assert_eq!(ptr.alias(), PRINTER_INSTANCE);
                 ptr.get_name()
             })
             .collect()
@@ -7531,10 +7531,12 @@ mod tests {
     #[test]
     fn test_subtype_ptr_cold_browse_resolves_on_first_reply() {
         let mut responder = SubtypeResponder::new();
-        let reply = responder.reply(&[(SUBTYPE, RRType::PTR)], None).unwrap();
+        let reply = responder
+            .reply(&[(PRINTER_SUBTYPE, RRType::PTR)], None)
+            .unwrap();
         let mut browser = new_test_zeroconf();
         let (tx, rx) = flume::unbounded();
-        browser.service_queriers.insert(SUBTYPE.into(), tx);
+        browser.service_queriers.insert(PRINTER_SUBTYPE.into(), tx);
         browser.handle_response(reply, responder.interface.index);
 
         let found: Vec<_> = rx
@@ -7546,8 +7548,8 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1);
         let service = &found[0];
-        assert_eq!(service.get_fullname(), INSTANCE);
-        assert_eq!(service.get_subtype().as_deref(), Some(SUBTYPE));
+        assert_eq!(service.get_fullname(), PRINTER_INSTANCE);
+        assert_eq!(service.get_subtype().as_deref(), Some(PRINTER_SUBTYPE));
         assert_eq!(service.get_hostname(), "printer.local.");
         assert_eq!(service.get_port(), 8080);
         assert_eq!(service.get_property_val_str("id"), Some("one"));
@@ -7561,29 +7563,95 @@ mod tests {
     fn test_subtype_ptr_answer_sections() {
         let mut responder = SubtypeResponder::new();
         for ty in [RRType::PTR, RRType::ANY] {
-            let cases = [(SUBTYPE, vec![]), (PARENT, vec![SUBTYPE])];
+            let cases = [
+                (PRINTER_SUBTYPE, vec![]),
+                (HTTP_SERVICE_TYPE, vec![PRINTER_SUBTYPE]),
+            ];
             for (name, expected_additional) in cases {
                 let reply = responder.reply(&[(name, ty)], None).unwrap();
                 assert_eq!(ptr_owners(reply.answers()), [name]);
                 assert_eq!(ptr_owners(reply.additionals()), expected_additional);
             }
 
-            for names in [[PARENT, SUBTYPE], [SUBTYPE, PARENT]] {
+            for names in [
+                [HTTP_SERVICE_TYPE, PRINTER_SUBTYPE],
+                [PRINTER_SUBTYPE, HTTP_SERVICE_TYPE],
+            ] {
                 let questions = names.map(|name| (name, ty));
                 let reply = responder.reply(&questions, None).unwrap();
                 let mut owners = ptr_owners(reply.answers());
                 owners.sort_unstable();
-                assert_eq!(owners, [PARENT, SUBTYPE]);
+                assert_eq!(owners, [HTTP_SERVICE_TYPE, PRINTER_SUBTYPE]);
                 assert!(ptr_owners(reply.additionals()).is_empty());
             }
+        }
+    }
+
+    /// Each record is sent once, even if several questions name the
+    /// instance's service type or subtype.
+    #[test]
+    fn test_subtype_ptr_reply_has_no_duplicates() {
+        let mut responder = SubtypeResponder::new();
+        for questions in [
+            [
+                (HTTP_SERVICE_TYPE, RRType::PTR),
+                (PRINTER_SUBTYPE, RRType::PTR),
+            ],
+            [
+                (PRINTER_SUBTYPE, RRType::ANY),
+                (HTTP_SERVICE_TYPE, RRType::PTR),
+            ],
+            [
+                (HTTP_SERVICE_TYPE, RRType::PTR),
+                (HTTP_SERVICE_TYPE, RRType::ANY),
+            ],
+        ] {
+            let reply = responder.reply(&questions, None).unwrap();
+
+            // One PTR answer for each name asked.
+            let mut asked: Vec<&str> = questions.iter().map(|(name, _)| *name).collect();
+            asked.sort_unstable();
+            asked.dedup();
+            let mut answers = ptr_owners(reply.answers());
+            answers.sort_unstable();
+            assert_eq!(answers, asked, "questions: {:?}", questions);
+
+            // The subtype PTR is an additional record only if it was not asked.
+            let expected_additional_ptrs = if asked.contains(&PRINTER_SUBTYPE) {
+                vec![]
+            } else {
+                vec![PRINTER_SUBTYPE]
+            };
+            assert_eq!(
+                ptr_owners(reply.additionals()),
+                expected_additional_ptrs,
+                "questions: {:?}",
+                questions
+            );
+
+            let other_additionals: Vec<RRType> = reply
+                .additionals()
+                .iter()
+                .map(|record| record.get_type())
+                .filter(|ty| *ty != RRType::PTR)
+                .collect();
+            assert_eq!(
+                other_additionals,
+                [RRType::SRV, RRType::TXT, RRType::A],
+                "questions: {:?}",
+                questions
+            );
         }
     }
 
     #[test]
     fn test_subtype_ptr_known_answers() {
         let mut responder = SubtypeResponder::new();
-        for (known_name, other_name) in [(PARENT, SUBTYPE), (SUBTYPE, PARENT)] {
-            let known = Some((known_name, INSTANCE, 4500));
+        for (known_name, other_name) in [
+            (HTTP_SERVICE_TYPE, PRINTER_SUBTYPE),
+            (PRINTER_SUBTYPE, HTTP_SERVICE_TYPE),
+        ] {
+            let known = Some((known_name, PRINTER_INSTANCE, 4500));
             assert!(responder
                 .reply(&[(known_name, RRType::PTR)], known)
                 .is_none());
@@ -7600,7 +7668,7 @@ mod tests {
             }
 
             for stale_or_unrelated in [
-                (known_name, INSTANCE, 1),
+                (known_name, PRINTER_INSTANCE, 1),
                 (known_name, "other._http._tcp.local.", 4500),
             ] {
                 let reply = responder
