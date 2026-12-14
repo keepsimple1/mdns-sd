@@ -2,13 +2,8 @@
 
 ## Breaking changes
 
-- Browsing a service type no longer reports a subtype. Before, browsing
-  `_http._tcp.local.` could report `sub_ty_domain` (`get_subtype()`) as
-  `_printer._sub._http._tcp.local.` for an instance with that subtype. Now
-  `sub_ty_domain` is set only when a subtype is browsed, and then it is that subtype.
-  It also no longer reports a subtype that was withdrawn, expired or replaced. (#576)
-  To get all subtypes of an instance, use the new `browse_with()` with
-  `BrowseOptions::new().with_live_subtypes(true)` and read
+- Browsing a service type no longer reports a subtype. To get all subtypes of an instance,
+  use the new `browse_with()` with `BrowseOptions::new().with_live_subtypes(true)` and read
   `ResolvedService::live_subtypes`. (#578)
 - The `cached-subtype` metric now counts cached subtype PTR records. (#576)
 
@@ -18,11 +13,8 @@
   as `browse_with()` with the default options. (#578)
 - `BrowseOptions::with_live_subtypes(true)` fills in the new
   `ResolvedService::live_subtypes`: the subtypes of the instance's primary service type
-  received so far that have not expired or been withdrawn. A new `ServiceResolved` is
-  sent when a subtype is added or removed. With the `serde` feature, JSON written
-  before this field still deserializes. (#578)
-- `ResolvedService::get_primary_type()` returns the primary service type, also when a
-  subtype was browsed. (#576)
+  received so far. A new `ServiceResolved` is sent when a subtype is added or removed. (#578)
+- `ResolvedService::get_primary_type()` always returns the primary service type. (#576)
 
 ## Bug fixes / improvements
 
