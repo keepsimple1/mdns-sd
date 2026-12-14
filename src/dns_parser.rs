@@ -2026,10 +2026,31 @@ impl DnsOutgoing {
             )
         };
 
-        let ptr_added = self.add_answer(msg, service_ptr(queried_name));
+        let ptr = service_ptr(queried_name);
+
+        // Make sure we don't duplicate PTR answers even if the same service type asked twice.
+        if self.answers.iter().any(|answer| answer.matches(&ptr)) {
+            trace!("PTR {queried_name} -> {service_fullname} is already answered");
+            return;
+        }
+
+        // Make sure we don't duplicate additional records.
+        let instance_answered = self.answers.iter().any(|answer| {
+            answer
+                .any()
+                .downcast_ref::<DnsPointer>()
+                .is_some_and(|other| other.alias() == service_fullname)
+        });
+
+        let ptr_added = self.add_answer(msg, ptr);
 
         if !ptr_added {
             trace!("answer was not added for msg {:?}", msg);
+            return;
+        }
+
+        if instance_answered {
+            trace!("additional records of {service_fullname} are already added");
             return;
         }
 
