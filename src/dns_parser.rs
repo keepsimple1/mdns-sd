@@ -1976,7 +1976,7 @@ impl DnsOutgoing {
         self.answers.push(answer.boxed());
     }
 
-    /// Adds a PTR answer for `service` along with recommended additional records
+    /// Answers the queried service type or subtype with a PTR and recommended additional records
     /// (SRV, TXT, and address records) per [RFC 6763 Section 12.1].
     ///
     /// Resolves any name conflicts via `dns_registry` and selects addresses
@@ -1987,6 +1987,7 @@ impl DnsOutgoing {
     pub(crate) fn add_answer_with_additionals(
         &mut self,
         msg: &DnsIncoming,
+        queried_name: &str,
         service: &ServiceInfo,
         intf: &MyIntf,
         dns_registry: &DnsRegistry,
@@ -2015,31 +2016,38 @@ impl DnsOutgoing {
             return;
         }
 
-        let ptr_added = self.add_answer(
-            msg,
+        let service_ptr = |owner: &str| {
             DnsPointer::new(
-                service.get_type(),
+                owner,
                 RRType::PTR,
                 CLASS_IN,
                 service.get_other_ttl(),
                 service_fullname.to_string(),
-            ),
-        );
+            )
+        };
+
+        let ptr_added = self.add_answer(msg, service_ptr(queried_name));
 
         if !ptr_added {
             trace!("answer was not added for msg {:?}", msg);
             return;
         }
 
-        if let Some(sub) = service.get_subtype() {
-            trace!("Adding subdomain {}", sub);
-            self.add_additional_answer(DnsPointer::new(
-                sub,
-                RRType::PTR,
-                CLASS_IN,
-                service.get_other_ttl(),
-                service_fullname.to_string(),
-            ));
+        if let Some(subtype) = service.get_subtype() {
+            // Check all questions so the result is independent of their order.
+            let subtype_ptr_requested = msg.questions().iter().any(|q| {
+                q.entry_name() == subtype
+                    && matches!(q.entry_type(), RRType::PTR | RRType::ANY)
+                    && q.is_class_in_or_any()
+            });
+
+            if !subtype_ptr_requested {
+                let ptr = service_ptr(subtype);
+
+                if !ptr.suppressed_by(msg) {
+                    self.add_additional_answer(ptr);
+                }
+            }
         }
 
         // Add recommended additional answers according to
