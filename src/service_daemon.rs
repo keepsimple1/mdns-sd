@@ -3849,11 +3849,9 @@ impl Zeroconf {
 
             if is_address {
                 if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
-                    // A rival on this link has an address on this link. An
-                    // address outside the subnets of the receiving interface
-                    // came from another link: an mDNS reflector, multicast
-                    // forwarding, or our own record of another interface
-                    // copied over to this one (issue #560).
+                    // An address outside the subnets of the receiving interface
+                    // came from another link: an mDNS reflector, multicast forwarding,
+                    // or our own record of another interface copied over to this one.
                     if !addr_on_intf_link(my_intf, &answer_addr.ip()) {
                         debug!(
                             "conflict handler: answer addr {} not in the subnet of intf {}",
@@ -5168,8 +5166,7 @@ fn add_answer_of_service(
 /// our services publishes it for that hostname (original or renamed).
 ///
 /// The address may be published on any of our interfaces, not only the one that
-/// received it: a record of ours can reach another interface of ours, and it is
-/// still ours there (issue #560).
+/// received it.
 ///
 /// Note: an address being on one of our interfaces is not enough to call it
 /// ours. It might be an address that our services don't publish, that is a real
@@ -9155,7 +9152,7 @@ mod tests {
         // original hostname.
         assert!(own("rename545-2.local.", service_addr));
         assert!(own("RENAME545.local.", service_addr));
-        // Issue #560: an address the service publishes on another interface
+        // An address the service publishes on another interface
         // is ours too, wherever it is received.
         assert!(own("rename545-2.local.", other_intf_addr));
         assert!(own("rename545.local.", other_intf_addr_v6));
@@ -9181,7 +9178,7 @@ mod tests {
 
         let v4_only = intf(&[test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10))]);
         assert!(addr_on_intf_link(&v4_only, &v4(192, 168, 1, 99)));
-        // Issue #560: loopback records copied over to a LAN interface.
+        // Loopback records copied over to a LAN interface.
         assert!(!addr_on_intf_link(&v4_only, &v4(127, 0, 0, 1)));
         assert!(!addr_on_intf_link(&v4_only, &v4(10, 0, 0, 5)));
         // No IPv6 subnet to check against.
@@ -9511,7 +9508,7 @@ mod tests {
         assert_eq!(current_hostname(&daemon), "rename545-3.local.");
     }
 
-    /// Issue #560: an address record from another link, such as our own record
+    /// An address record from another link, such as our own record
     /// of another interface copied over, is not a conflict on this link.
     #[test]
     fn test_off_link_address_is_not_a_hostname_conflict() {
@@ -10783,7 +10780,7 @@ mod tests {
         assert_eq!(zc.cache.subtype_count(), 1);
     }
 
-    /// A `ResolvedService` answers the name that was browsed (issue #574):
+    /// A `ResolvedService` answers the name that was browsed:
     /// browsing the service type reports no subtype, and browsing a subtype
     /// reports that subtype, even when the instance has other subtypes too.
     #[test]
