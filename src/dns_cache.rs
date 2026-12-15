@@ -64,9 +64,6 @@ pub(crate) struct DnsCache {
     /// DnsAddr records indexed by the hostname in lowercase.
     addr: HashMap<String, Vec<DnsRecordIntf>>,
 
-    /// A reverse lookup table from "instance fullname" to "subtype PTR name"
-    subtype: HashMap<String, String>,
-
     /// Negative responses:
     /// A map from "instance fullname" to DnsNSec.
     nsec: HashMap<String, Vec<DnsRecordIntf>>,
@@ -79,7 +76,6 @@ impl DnsCache {
             srv: HashMap::new(),
             txt: HashMap::new(),
             addr: HashMap::new(),
-            subtype: HashMap::new(),
             nsec: HashMap::new(),
         }
     }
@@ -109,8 +105,63 @@ impl DnsCache {
         self.nsec.values().map(|v| v.len()).sum()
     }
 
+    /// Count the subtype PTR records (`<sub>._sub.<type>`) in the cache.
     pub(crate) fn subtype_count(&self) -> usize {
-        self.subtype.len()
+        self.ptr
+            .iter()
+            .filter(|(name, _)| split_sub_domain(name).1.is_some())
+            .map(|(_, records)| records.len())
+            .sum()
+    }
+
+    /// Returns the subtypes (`<sub>._sub.<ty_domain>`) that have a PTR record
+    /// pointing to `instance` that does not expire soon.
+    ///
+    /// A goodbye is cached with TTL 1, so a withdrawn subtype is left out at once.
+    pub(crate) fn live_subtypes(
+        &self,
+        primary_type: &str,
+        instance: &str,
+        now: Instant,
+    ) -> HashSet<String> {
+        self.ptr
+            .iter()
+            .filter(|(name, _)| matches!(split_sub_domain(name), (ty, Some(_subtype)) if ty == primary_type))
+            .filter(|(_, records)| {
+                records.iter().any(|r| {
+                    !r.record.expires_soon(now)
+                        && r.record
+                            .any()
+                            .downcast_ref::<DnsPointer>()
+                            .is_some_and(|ptr| ptr.alias() == instance)
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns `(primary service type, instance)` for each subtype PTR record that
+    /// has expired at `now` and was not a goodbye (TTL 1).
+    ///
+    /// Call this before [`evict_expired_services`](Self::evict_expired_services).
+    /// A goodbye is reported when it is received, so it is left out here.
+    pub(crate) fn expired_subtype_ptrs(&self, now: Instant) -> HashSet<(String, String)> {
+        let mut expired = HashSet::new();
+        for (name, records) in self.ptr.iter() {
+            let (primary_type, Some(_)) = split_sub_domain(name) else {
+                continue;
+            };
+            for r in records {
+                let record = r.record.get_record();
+                if !record.is_expired(now) || record.get_ttl() <= 1 {
+                    continue;
+                }
+                if let Some(ptr) = r.record.any().downcast_ref::<DnsPointer>() {
+                    expired.insert((primary_type.to_string(), ptr.alias().to_string()));
+                }
+            }
+        }
+        expired
     }
 
     pub(crate) fn get_ptr(&self, ty_domain: &str) -> Option<&Vec<DnsRecordIntf>> {
@@ -127,11 +178,6 @@ impl DnsCache {
 
     pub(crate) fn get_addr(&self, hostname: &str) -> Option<&Vec<DnsRecordIntf>> {
         self.addr.get(&hostname.to_lowercase())
-    }
-
-    /// A reverse lookup table from "instance fullname" to "subtype PTR name"
-    pub(crate) fn get_subtype(&self, fullname: &str) -> Option<&String> {
-        self.subtype.get(fullname)
     }
 
     /// Returns the list of instances that has `host` as its hostname.
@@ -231,20 +277,6 @@ impl DnsCache {
         is_for_us: bool,
     ) -> Option<(&DnsRecordIntf, bool)> {
         let entry_name = incoming.get_name().to_string();
-
-        // If it is PTR with subtype, store a mapping from the instance fullname
-        // to the subtype in this cache.
-        if incoming.get_type() == RRType::PTR && is_for_us {
-            let (_, subtype_opt) = split_sub_domain(&entry_name);
-            if let Some(subtype) = subtype_opt {
-                if let Some(ptr) = incoming.any().downcast_ref::<DnsPointer>() {
-                    if !self.subtype.contains_key(ptr.alias()) {
-                        self.subtype
-                            .insert(ptr.alias().to_string(), subtype.to_string());
-                    }
-                }
-            }
-        }
 
         // Look up the existing records without creating an entry yet.
         let entry_name_lower = entry_name.to_lowercase();
@@ -437,6 +469,10 @@ impl DnsCache {
                 !expired
             });
         }
+
+        // Remove PTR names that have no records left. Otherwise the cache keeps a key
+        // for every name it has ever seen, which would grow without bound.
+        self.ptr.retain(|_, records| !records.is_empty());
 
         expired_instances
     }
@@ -1129,5 +1165,49 @@ mod tests {
         let ptr = &cache.get_ptr(ty_domain).unwrap()[0].record;
         assert_eq!(ptr.get_expire(), ptr_expire - slept);
         assert_eq!(ptr.get_record().get_refresh_time(), ptr_refresh - slept);
+    }
+
+    /// Some devices (e.g. Google Cast) publish a new subtype name every so often
+    /// and let the old ones expire. Once a subtype PTR expires, its entry must
+    /// be gone from the cache, not left behind as an empty `Vec`.
+    #[test]
+    fn test_expired_subtype_ptr_leaves_no_empty_entry() {
+        let ty_domain = "_googlecast._tcp.local.";
+        let sub_a = "_A._sub._googlecast._tcp.local.";
+        let sub_b = "_B._sub._googlecast._tcp.local.";
+        let instance = "cast._googlecast._tcp.local.";
+        let intf = make_intf("en0", 1);
+
+        let mut cache = DnsCache::new();
+        let mut timers = Vec::new();
+        cache.add_or_update(
+            &intf,
+            DnsPointer::new(ty_domain, RRType::PTR, CLASS_IN, 4500, instance.to_string()).boxed(),
+            &mut timers,
+            true,
+        );
+        for sub in [sub_a, sub_b] {
+            cache.add_or_update(
+                &intf,
+                DnsPointer::new(sub, RRType::PTR, CLASS_IN, 120, instance.to_string()).boxed(),
+                &mut timers,
+                true,
+            );
+        }
+        assert_eq!(cache.subtype_count(), 2);
+
+        // Longer than the subtype PTR TTL, shorter than the service type PTR TTL.
+        cache.age_records(Duration::from_secs(200));
+        cache.evict_expired_services(Instant::now());
+
+        assert!(cache.get_ptr(sub_a).is_none());
+        assert!(cache.get_ptr(sub_b).is_none());
+        assert_eq!(cache.subtype_count(), 0);
+        assert_eq!(
+            cache.all_ptr().len(),
+            1,
+            "only the service type PTR is left"
+        );
+        assert_eq!(cache.get_ptr(ty_domain).unwrap().len(), 1);
     }
 }
