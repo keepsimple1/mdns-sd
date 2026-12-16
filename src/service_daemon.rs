@@ -31,7 +31,7 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, error, trace};
 use crate::{
-    dns_cache::{DnsCache, IpType},
+    dns_cache::{DnsCache, IpType, RemovalResult},
     dns_parser::{
         escaped_label_wire_len, ip_address_rr_type, max_pkt_absolute, truncate_label_to_wire_len,
         DnsAddress, DnsEntryExt, DnsIncoming, DnsNSec, DnsOutgoing, DnsPointer, DnsQuestion,
@@ -3291,11 +3291,11 @@ impl Zeroconf {
     /// active.
     fn query_unresolved_instances(&mut self, ty_domain: &str) {
         let now = Instant::now();
-        let mut instances = Vec::new();
+        let mut instances = HashSet::new(); // Each interface can have its own PTR.
         if let Some(records) = self.cache.get_ptr(ty_domain) {
             for record in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 if let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() {
-                    instances.push(ptr.alias().to_string());
+                    instances.insert(ptr.alias().to_string());
                 }
             }
         }
@@ -3315,7 +3315,8 @@ impl Zeroconf {
         sender: &Sender<ServiceEvent>,
         now: Instant,
     ) {
-        let aliases: Vec<String> = self
+        // Each interface can have its own PTR for the same instance.
+        let aliases: HashSet<String> = self
             .cache
             .get_ptr(ty_domain)
             .map(|records| {
@@ -3550,7 +3551,7 @@ impl Zeroconf {
             }
 
             debug!("record is expired, removing it from cache.");
-            if self.cache.remove(record) {
+            if self.cache.remove(record, if_index) {
                 // for PTR records, send event to listeners
                 if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
                     removed_ptrs
@@ -3634,7 +3635,7 @@ impl Zeroconf {
         };
         for record in msg.all_records() {
             // For a subtype PTR already in the cache: (service type, instance,
-            // whether the cached record is live).
+            // whether it is live on any interface).
             let subtype_before = self.watched_subtype_ptr(&watched, &record, now);
 
             match self
@@ -3688,7 +3689,8 @@ impl Zeroconf {
                     // A goodbye (TTL 1) withdraws a subtype, and a new announcement
                     // can restore it before it expires.
                     if let Some((ty, instance, was_live)) = subtype_before {
-                        if was_live == dns_record.record.expires_soon(now) {
+                        let name = dns_record.record.get_name().to_string();
+                        if was_live != self.cache.has_live_ptr(&name, &instance, now) {
                             subtype_changes.insert((ty, instance));
                         }
                     }
@@ -3743,7 +3745,7 @@ impl Zeroconf {
 
     /// If `record` is a PTR record of a subtype of a type in `watched`, and the
     /// cache has it, returns (service type, instance, whether the cached record
-    /// is live, i.e. does not expire soon).
+    /// is live on any interface, i.e. does not expire soon).
     fn watched_subtype_ptr(
         &self,
         watched: &HashSet<String>,
@@ -3760,15 +3762,18 @@ impl Zeroconf {
             return None;
         }
         let instance = record.any().downcast_ref::<DnsPointer>()?.alias();
-        let cached = self
+        if !self
             .cache
             .get_ptr(record.get_name())?
             .iter()
-            .find(|r| r.record.matches(record.as_ref()))?;
+            .any(|r| r.record.matches(record.as_ref()))
+        {
+            return None;
+        }
         Some((
             ty.to_string(),
             instance.to_string(),
-            !cached.record.expires_soon(now),
+            self.cache.has_live_ptr(record.get_name(), instance, now),
         ))
     }
 
@@ -3875,13 +3880,16 @@ impl Zeroconf {
                 continue;
             }
 
+            // Each interface can have its own PTR for the same instance.
+            let mut checked = HashSet::new();
+
             for ptr in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 let Some(dns_ptr) = ptr.record.any().downcast_ref::<DnsPointer>() else {
                     continue;
                 };
 
                 let instance = dns_ptr.alias();
-                if !updated_instances.contains(instance) {
+                if !updated_instances.contains(instance) || !checked.insert(instance) {
                     continue;
                 }
 
@@ -4331,20 +4339,27 @@ impl Zeroconf {
     /// service listeners.
     fn evict_expired_services(&mut self, now: Instant) {
         // Read before eviction removes them.
-        let subtype_changes = if self.subtype_watched_types().is_empty() {
+        let mut subtype_changes = if self.subtype_watched_types().is_empty() {
             HashSet::new()
         } else {
             self.cache.expired_subtype_ptrs(now)
         };
 
-        let expired_services = self.cache.evict_expired_services(now);
-        if !expired_services.is_empty() {
+        let RemovalResult {
+            removed_instances,
+            modified_instances,
+        } = self.cache.evict_expired_services(now);
+        if !removed_instances.is_empty() {
             debug!(
                 "run: send {} service removal to listeners",
-                expired_services.len()
+                removed_instances.len()
             );
-            self.notify_service_removal(expired_services);
+            self.notify_service_removal(removed_instances);
         }
+
+        // The SRV or TXT record in use changed, e.g. to one from another interface.
+        self.resolve_updated_instances(&modified_instances);
+        subtype_changes.retain(|(_, instance)| !modified_instances.contains(instance));
 
         self.resolve_subtype_changes(&subtype_changes);
     }
@@ -11148,6 +11163,111 @@ mod tests {
         );
         assert!(zc.cache.get_ptr(sub_a).is_none());
         assert!(zc.cache.get_ptr(sub_c).is_none());
+    }
+
+    /// Two devices on different links use the same names. A goodbye from one of them
+    /// must not remove the service while the other one is still there.
+    #[test]
+    fn test_goodbye_on_one_interface_keeps_service() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_twolinks._tcp.local.";
+        let instance = "dev._twolinks._tcp.local.";
+        let host = "two-links-host.local.";
+
+        // The second link is a made-up interface.
+        let (index_a, intf_a) = loopback_interface();
+        let intf_b = InterfaceId {
+            name: "test-b".to_string(),
+            index: 99_999,
+        };
+        let index_b = intf_b.index;
+        zc.my_intfs.insert(
+            index_b,
+            MyIntf {
+                name: intf_b.name.clone(),
+                index: index_b,
+                addrs: HashSet::new(),
+                max_packet_size_v4: MAX_PKT_DEFAULT,
+                max_packet_size_v6: MAX_PKT_DEFAULT,
+            },
+        );
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.service_queriers.insert(ty.to_string(), sender);
+
+        // The announcement of a device, or its goodbye if `ttl` is 0.
+        let receive = |zc: &mut super::Zeroconf, intf: &InterfaceId, if_index, port, ttl| {
+            let unique = CLASS_IN | CLASS_CACHE_FLUSH;
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_record(DnsPointer::new(
+                ty,
+                RRType::PTR,
+                CLASS_IN,
+                ttl,
+                instance.to_string(),
+            ));
+            out.add_answer_record(DnsSrv::new(
+                instance,
+                unique,
+                ttl,
+                0,
+                0,
+                port,
+                host.to_string(),
+            ));
+            out.add_answer_record(DnsTxt::new(instance, unique, ttl, vec![0]));
+            out.add_answer_record(DnsAddress::new(
+                host,
+                RRType::A,
+                unique,
+                ttl,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                intf.clone(),
+            ));
+            for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+                let msg = DnsIncoming::new(packet, intf.clone()).unwrap();
+                zc.handle_response(msg, if_index);
+            }
+        };
+        let expire_goodbyes = |zc: &mut super::Zeroconf| {
+            zc.cache.age_records(Duration::from_secs(2));
+            zc.evict_expired_services(Instant::now());
+        };
+        // Summary of the events: found, ports of resolved, removed.
+        let summary = || {
+            let (mut found, mut ports, mut removed) = (0, Vec::new(), 0);
+            for event in receiver.try_iter() {
+                match event {
+                    ServiceEvent::ServiceFound(..) => found += 1,
+                    ServiceEvent::ServiceResolved(info) => ports.push(info.port),
+                    ServiceEvent::ServiceRemoved(..) => removed += 1,
+                    _ => {}
+                }
+            }
+            (found, ports, removed)
+        };
+
+        receive(&mut zc, &intf_a, index_a, 80, 4500);
+        assert_eq!(summary(), (1, vec![80], 0));
+
+        // `ServiceFound` is not sent again for the second interface.
+        zc.cache.age_records(Duration::from_secs(2));
+        receive(&mut zc, &intf_b, index_b, 81, 4500);
+        assert_eq!(summary(), (0, vec![81], 0));
+
+        // The cache flush on one link did not expire the records of the other.
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![], 0));
+
+        // One device leaves: the other one is now reported.
+        receive(&mut zc, &intf_b, index_b, 81, 0);
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![80], 0));
+
+        // The last device leaves.
+        receive(&mut zc, &intf_a, index_a, 80, 0);
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![], 1));
     }
 
     #[test]
