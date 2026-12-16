@@ -3827,198 +3827,27 @@ impl Zeroconf {
         }
     }
 
+    /// Checks for conflicts between our own services and the answers in `msg`.
     fn conflict_handler(&mut self, msg: &DnsIncoming, if_index: u32) {
         let Some(my_intf) = self.my_intfs.get(&if_index) else {
-            debug!("handle_response: no intf found for index {if_index}");
+            debug!("conflict_handler: no intf found for index {if_index}");
             return;
         };
 
         let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) else {
+            debug!("conflict_handler: no dns_registry found for index {if_index}");
             return;
         };
 
         for answer in msg.answers().iter() {
-            let mut new_records = Vec::new();
-
-            let name = answer.get_name();
-            if !dns_registry.probing.contains_key(name) {
-                continue;
-            }
-
-            let is_address = matches!(answer.get_type(), RRType::A | RRType::AAAA);
-
-            if is_address {
-                if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
-                    // An address outside the subnets of the receiving interface
-                    // came from another link: an mDNS reflector, multicast forwarding,
-                    // or our own record of another interface copied over to this one.
-                    if !addr_on_intf_link(my_intf, &answer_addr.ip()) {
-                        debug!(
-                            "conflict handler: answer addr {} not in the subnet of intf {}",
-                            answer_addr.ip(),
-                            my_intf.name
-                        );
-                        continue;
-                    }
-
-                    // RFC 6762 section 9: only a record with different rdata
-                    // from another host is a conflict.
-                    if is_own_address(&self.my_services, dns_registry, name, &answer_addr.ip()) {
-                        debug!(
-                            "conflict handler: answer addr {} for '{name}' is our own",
-                            answer_addr.ip()
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            let Some(probe) = dns_registry.probing.get_mut(name) else {
-                continue;
-            };
-
-            if is_address {
-                // double check if any other address record matches rrdata,
-                // as there could be multiple addresses for the same name.
-                let any_match = probe.records.iter().any(|r| {
-                    r.get_type() == answer.get_type()
-                        && r.get_class() == answer.get_class()
-                        && r.rrdata_match(answer.as_ref())
-                });
-                if any_match {
-                    continue; // no conflict for this answer.
-                }
-            }
-
-            // Note: for address records, a conflict is detected at this point.
-
-            probe.records.retain(|record| {
-                let is_conflict = if is_address {
-                    // A conflict on a hostname renames the host, so all of its
-                    // address records (A and AAAA) move to the new name together.
-                    matches!(record.get_type(), RRType::A | RRType::AAAA)
-                        && record.get_class() == answer.get_class()
-                } else {
-                    record.get_type() == answer.get_type()
-                        && record.get_class() == answer.get_class()
-                        && !record.rrdata_match(answer.as_ref())
-                };
-
-                if is_conflict {
-                    debug!(
-                        "found conflict name: '{name}' record: {}: {} PEER: {}",
-                        record.get_type(),
-                        record.rdata_print(),
-                        answer.rdata_print()
-                    );
-
-                    // create a new name for this record
-                    // then remove the old record in probing.
-                    let mut new_record = record.clone();
-                    let new_name = if is_address {
-                        hostname_change(name)
-                    } else {
-                        name_change(name)
-                    };
-                    new_record.get_record_mut().set_new_name(new_name);
-                    new_records.push(new_record);
-                    return false; // old record is dropped from the probe.
-                }
-
-                true
-            });
-
-            // ?????
-            // if probe.records.is_empty() {
-            //     dns_registry.probing.remove(name);
-            // }
-
-            if new_records.is_empty() {
-                continue;
-            }
-
-            let mut waiting_services = probe.waiting_services.clone();
-
-            // The address records of this host that already finished probing
-            // also move to the new hostname, so that the new probe has all of
-            // the host's addresses.
-            if is_address {
-                if let Some(active_records) = dns_registry.active.get_mut(name) {
-                    active_records.retain(|record| {
-                        if matches!(record.get_type(), RRType::A | RRType::AAAA) {
-                            let mut new_record = record.clone();
-                            new_record
-                                .get_record_mut()
-                                .set_new_name(hostname_change(name));
-                            new_records.push(new_record);
-                            return false;
-                        }
-                        true
-                    });
-                }
-
-                // A new hostname affects every service on the host, not only
-                // the ones waiting on this probe. Note: must run before
-                // `name_changes` is updated below, while `name` still resolves.
-                for service in self.my_services.values() {
-                    let original = service.get_hostname();
-                    if original.eq_ignore_ascii_case(name)
-                        || dns_registry
-                            .resolve_name(original)
-                            .eq_ignore_ascii_case(name)
-                    {
-                        waiting_services.insert(service.get_fullname().to_string());
-                    }
-                }
-            }
-
-            // The rename invalidates what these services announced on this
-            // interface. They go back to probing, and are announced again under
-            // the new names when the new probes finish.
-            for service_name in waiting_services.iter() {
-                if let Some(info) = self.my_services.get_mut(&service_name.to_lowercase()) {
-                    info.set_status(if_index, ServiceStatus::Probing);
-                }
-            }
-
-            // Probing again with the new names.
-            let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
-
-            for record in new_records {
-                if dns_registry.update_hostname(name, record.get_name(), create_time) {
-                    self.timers.push(Reverse(create_time));
-                }
-
-                // remember the name changes (note: `name` might not be the original, it could be already changed once.)
-                dns_registry.name_changes.insert(
-                    record.get_record().get_original_name().to_string(),
-                    record.get_name().to_string(),
-                );
-
-                let new_probe = match dns_registry.probing.get_mut(record.get_name()) {
-                    Some(p) => p,
-                    None => {
-                        let new_probe = dns_registry
-                            .probing
-                            .entry(record.get_name().to_string())
-                            .or_insert_with(|| {
-                                debug!("conflict handler: new probe of {}", record.get_name());
-                                Probe::new(create_time)
-                            });
-                        self.timers.push(Reverse(new_probe.next_send));
-                        new_probe
-                    }
-                };
-
-                debug!(
-                    "insert record with new name '{}' {} into probe",
-                    record.get_name(),
-                    record.get_type()
-                );
-                new_probe.insert_record(record);
-
-                new_probe.waiting_services.extend(waiting_services.clone());
-            }
+            handle_answer_conflict(
+                answer,
+                my_intf,
+                dns_registry,
+                &mut self.my_services,
+                &mut self.timers,
+                if_index,
+            );
         }
     }
 
@@ -5094,6 +4923,192 @@ impl Zeroconf {
         self.increase_counter(Counter::CacheRefreshPTR, query_ptr_count);
         self.increase_counter(Counter::CacheRefreshSrvTxt, query_srv_count);
         self.increase_counter(Counter::CacheRefreshAddr, query_addr_count);
+    }
+}
+
+fn handle_answer_conflict(
+    answer: &DnsRecordBox,
+    my_intf: &MyIntf,
+    dns_registry: &mut DnsRegistry,
+    my_services: &mut HashMap<String, ServiceInfo>,
+    timers: &mut BinaryHeap<Reverse<Instant>>,
+    if_index: u32,
+) {
+    let mut new_records = Vec::new();
+
+    let name = answer.get_name();
+    if !dns_registry.probing.contains_key(name) {
+        return;
+    }
+
+    let is_address = matches!(answer.get_type(), RRType::A | RRType::AAAA);
+
+    if is_address {
+        if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
+            // An address outside the subnets of the receiving interface
+            // came from another link: an mDNS reflector, multicast forwarding,
+            // or our own record of another interface copied over to this one.
+            if !addr_on_intf_link(my_intf, &answer_addr.ip()) {
+                debug!(
+                    "conflict handler: answer addr {} not in the subnet of intf {}",
+                    answer_addr.ip(),
+                    my_intf.name
+                );
+                return;
+            }
+
+            // RFC 6762 section 9: only a record with different rdata
+            // from another host is a conflict.
+            if is_own_address(my_services, dns_registry, name, &answer_addr.ip()) {
+                debug!(
+                    "conflict handler: answer addr {} for '{name}' is our own",
+                    answer_addr.ip()
+                );
+                return;
+            }
+        }
+    }
+
+    let Some(probe) = dns_registry.probing.get_mut(name) else {
+        return;
+    };
+
+    if is_address {
+        // double check if any other address record matches rrdata,
+        // as there could be multiple addresses for the same name.
+        let any_match = probe.records.iter().any(|r| {
+            r.get_type() == answer.get_type()
+                && r.get_class() == answer.get_class()
+                && r.rrdata_match(answer.as_ref())
+        });
+        if any_match {
+            return; // no conflict for this answer.
+        }
+    }
+
+    // Note: for address records, a conflict is detected at this point.
+
+    probe.records.retain(|record| {
+        let is_conflict = if is_address {
+            // A conflict on a hostname renames the host, so all of its
+            // address records (A and AAAA) move to the new name together.
+            matches!(record.get_type(), RRType::A | RRType::AAAA)
+                && record.get_class() == answer.get_class()
+        } else {
+            record.get_type() == answer.get_type()
+                && record.get_class() == answer.get_class()
+                && !record.rrdata_match(answer.as_ref())
+        };
+
+        if is_conflict {
+            debug!(
+                "found conflict name: '{name}' record: {}: {} PEER: {}",
+                record.get_type(),
+                record.rdata_print(),
+                answer.rdata_print()
+            );
+
+            // create a new name for this record
+            // then remove the old record in probing.
+            let mut new_record = record.clone();
+            let new_name = if is_address {
+                hostname_change(name)
+            } else {
+                name_change(name)
+            };
+            new_record.get_record_mut().set_new_name(new_name);
+            new_records.push(new_record);
+            return false; // old record is dropped from the probe.
+        }
+
+        true
+    });
+
+    if new_records.is_empty() {
+        return; // no conflict found for this answer.
+    }
+
+    let mut waiting_services = probe.waiting_services.clone();
+
+    // The address records of this host that already finished probing
+    // also move to the new hostname, so that the new probe has all of
+    // the host's addresses.
+    if is_address {
+        if let Some(active_records) = dns_registry.active.get_mut(name) {
+            active_records.retain(|record| {
+                if matches!(record.get_type(), RRType::A | RRType::AAAA) {
+                    let mut new_record = record.clone();
+                    new_record
+                        .get_record_mut()
+                        .set_new_name(hostname_change(name));
+                    new_records.push(new_record);
+                    return false;
+                }
+                true
+            });
+        }
+
+        // A new hostname affects every service on the host, not only
+        // the ones waiting on this probe. Note: must run before
+        // `name_changes` is updated below, while `name` still resolves.
+        for service in my_services.values() {
+            let original = service.get_hostname();
+            if original.eq_ignore_ascii_case(name)
+                || dns_registry
+                    .resolve_name(original)
+                    .eq_ignore_ascii_case(name)
+            {
+                waiting_services.insert(service.get_fullname().to_string());
+            }
+        }
+    }
+
+    // The rename invalidates what these services announced on this
+    // interface. They go back to probing, and are announced again under
+    // the new names when the new probes finish.
+    for service_name in waiting_services.iter() {
+        if let Some(info) = my_services.get_mut(&service_name.to_lowercase()) {
+            info.set_status(if_index, ServiceStatus::Probing);
+        }
+    }
+
+    // Probing again with the new names.
+    let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
+
+    for record in new_records {
+        if dns_registry.update_hostname(name, record.get_name(), create_time) {
+            timers.push(Reverse(create_time));
+        }
+
+        // remember the name changes (note: `name` might not be the original, it could be already changed once.)
+        dns_registry.name_changes.insert(
+            record.get_record().get_original_name().to_string(),
+            record.get_name().to_string(),
+        );
+
+        let new_probe = match dns_registry.probing.get_mut(record.get_name()) {
+            Some(p) => p,
+            None => {
+                let new_probe = dns_registry
+                    .probing
+                    .entry(record.get_name().to_string())
+                    .or_insert_with(|| {
+                        debug!("conflict handler: new probe of {}", record.get_name());
+                        Probe::new(create_time)
+                    });
+                timers.push(Reverse(new_probe.next_send));
+                new_probe
+            }
+        };
+
+        debug!(
+            "insert record with new name '{}' {} into probe",
+            record.get_name(),
+            record.get_type()
+        );
+        new_probe.insert_record(record);
+
+        new_probe.waiting_services.extend(waiting_services.clone());
     }
 }
 
