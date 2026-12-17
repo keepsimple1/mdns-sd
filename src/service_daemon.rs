@@ -10916,6 +10916,25 @@ mod tests {
         (index, interface_id)
     }
 
+    /// Adds a made-up interface to `zc` as a second link, and returns its index and id.
+    fn add_second_interface(zc: &mut super::Zeroconf) -> (u32, InterfaceId) {
+        let interface_id = InterfaceId {
+            name: "test-b".to_string(),
+            index: 99_999,
+        };
+        zc.my_intfs.insert(
+            interface_id.index,
+            MyIntf {
+                name: interface_id.name.clone(),
+                index: interface_id.index,
+                addrs: HashSet::new(),
+                max_packet_size_v4: MAX_PKT_DEFAULT,
+                max_packet_size_v6: MAX_PKT_DEFAULT,
+            },
+        );
+        (interface_id.index, interface_id)
+    }
+
     /// Feeds a response into `zc` with a PTR record of `ttl` seconds for each
     /// `(name, ttl)` in `ptrs`, all pointing to `instance`. With `with_records`,
     /// it also has the SRV, TXT and A records of the instance.
@@ -10925,8 +10944,20 @@ mod tests {
         instance: &str,
         with_records: bool,
     ) {
-        let host = "subtype-host.local.";
         let (index, interface_id) = loopback_interface();
+        receive_ptrs_on(zc, index, &interface_id, ptrs, instance, with_records);
+    }
+
+    /// Like [`receive_ptrs`], but the response is received on the interface `index`.
+    fn receive_ptrs_on(
+        zc: &mut super::Zeroconf,
+        index: u32,
+        interface_id: &InterfaceId,
+        ptrs: &[(&str, u32)],
+        instance: &str,
+        with_records: bool,
+    ) {
+        let host = "subtype-host.local.";
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         for (name, ttl) in ptrs {
             out.add_answer_record(DnsPointer::new(
@@ -11165,6 +11196,70 @@ mod tests {
         assert!(zc.cache.get_ptr(sub_c).is_none());
     }
 
+    /// A subtype PTR received on two interfaces stays in `live_subtypes` until its
+    /// copy on each of them is gone, by a goodbye or by expiring.
+    #[test]
+    fn test_browse_with_subtypes_on_two_interfaces() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_twosub._tcp.local.";
+        let sub_a = "_a._sub._twosub._tcp.local.";
+        let sub_b = "_b._sub._twosub._tcp.local.";
+        let instance = "i0._twosub._tcp.local.";
+        let (index_a, intf_a) = loopback_interface();
+        let (index_b, intf_b) = add_second_interface(&mut zc);
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+
+        // `sub_b` on the first interface expires before the one on the second.
+        receive_ptrs_on(
+            &mut zc,
+            index_a,
+            &intf_a,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 120)],
+            instance,
+            true,
+        );
+        assert_eq!(
+            resolved_subtypes(&receiver).last(),
+            Some(&subtypes(&[sub_a, sub_b]))
+        );
+
+        // The second interface adds no subtype.
+        receive_ptrs_on(
+            &mut zc,
+            index_b,
+            &intf_b,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 4500)],
+            instance,
+            false,
+        );
+        assert!(resolved_subtypes(&receiver).is_empty());
+
+        // A goodbye for `sub_a` on the first interface: still live on the second.
+        receive_ptrs_on(&mut zc, index_a, &intf_a, &[(sub_a, 0)], instance, false);
+        assert!(resolved_subtypes(&receiver).is_empty());
+
+        // Neither the goodbye expiring nor `sub_b` expiring on the first interface
+        // changes the subtypes.
+        zc.cache.age_records(Duration::from_secs(200));
+        zc.evict_expired_services(Instant::now());
+        assert!(resolved_subtypes(&receiver).is_empty());
+        assert_eq!(zc.cache.get_ptr(sub_a).unwrap().len(), 1);
+        assert_eq!(zc.cache.get_ptr(sub_b).unwrap().len(), 1);
+
+        // A goodbye for `sub_a` on the second interface: its last copy.
+        receive_ptrs_on(&mut zc, index_b, &intf_b, &[(sub_a, 0)], instance, false);
+        assert_eq!(resolved_subtypes(&receiver), vec![subtypes(&[sub_b])]);
+    }
+
     /// Two devices on different links use the same names. A goodbye from one of them
     /// must not remove the service while the other one is still there.
     #[test]
@@ -11174,23 +11269,8 @@ mod tests {
         let instance = "dev._twolinks._tcp.local.";
         let host = "two-links-host.local.";
 
-        // The second link is a made-up interface.
         let (index_a, intf_a) = loopback_interface();
-        let intf_b = InterfaceId {
-            name: "test-b".to_string(),
-            index: 99_999,
-        };
-        let index_b = intf_b.index;
-        zc.my_intfs.insert(
-            index_b,
-            MyIntf {
-                name: intf_b.name.clone(),
-                index: index_b,
-                addrs: HashSet::new(),
-                max_packet_size_v4: MAX_PKT_DEFAULT,
-                max_packet_size_v6: MAX_PKT_DEFAULT,
-            },
-        );
+        let (index_b, intf_b) = add_second_interface(&mut zc);
 
         let (sender, receiver) = flume::bounded(20);
         zc.service_queriers.insert(ty.to_string(), sender);

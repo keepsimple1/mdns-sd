@@ -859,9 +859,12 @@ impl DnsCache {
     }
 
     /// Removes all records that were received on `intf_id`.
-    /// Returns a tuple of:
-    /// 1. a map of fully removed instances per ty_domain (PTR gone).
-    /// 2. a set of modified instances that lost records but still have PTR entries.
+    ///
+    /// `removed_instances` in the result has, for each ty_domain, the instances whose
+    /// last PTR record was on `intf_id`, i.e. no other interface has one.
+    ///
+    /// `modified_instances` has the other instances that lost SRV or TXT records on
+    /// `intf_id`, or whose host lost address records there.
     pub(crate) fn remove_records_on_intf(&mut self, intf_id: InterfaceId) -> RemovalResult {
         let mut removed_instances = HashMap::new();
         let mut modified_instances = HashSet::new();
