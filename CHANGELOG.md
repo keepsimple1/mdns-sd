@@ -5,10 +5,7 @@ This is a bug fix release.
 ## Bug fixes / improvements
 
 - Don't take an address record for our own hostname as a conflict when it comes from
-  another interface, e.g. through a reflector or multicast forwarding. Before, the host
-  was renamed on the receiving interface only. Our own addresses are now checked across
-  all interfaces, which also covers IPv6 link-local addresses of another interface. (#571)
-- Refactoring: extract `handle_answer_conflict`. No behavior change. (#581)
+  another interface, e.g. through a reflector or multicast forwarding. (#571)
 
 ## All changes
 
