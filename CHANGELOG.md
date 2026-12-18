@@ -1,3 +1,17 @@
+# Version 0.23.1 (2026-12-17)
+
+This is a bug fix release.
+
+## Bug fixes / improvements
+
+- Don't take an address record for our own hostname as a conflict when it comes from
+  another interface, e.g. through a reflector or multicast forwarding. (#571)
+
+## All changes
+
+* `4f50673 2026-12-15` refactoring only: extract handle_answer_conflict (#581) (keepsimple1)
+* `21b5073 2026-12-14` fix: don't take our own address from another interface for a rival's (#571) (keepsimple1)
+
 # Version 0.23.0 (2026-12-13)
 
 ## Breaking changes
