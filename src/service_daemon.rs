@@ -4952,8 +4952,6 @@ fn handle_answer_conflict(
     timers: &mut BinaryHeap<Reverse<Instant>>,
     if_index: u32,
 ) {
-    let mut new_records = Vec::new();
-
     let name = answer.get_name();
     if !dns_registry.probing.contains_key(name) {
         return;
@@ -5006,66 +5004,79 @@ fn handle_answer_conflict(
 
     // Note: for address records, a conflict is detected at this point.
 
-    probe.records.retain(|record| {
-        let is_conflict = if is_address {
-            // A conflict on a hostname renames the host, so all of its
-            // address records (A and AAAA) move to the new name together.
-            matches!(record.get_type(), RRType::A | RRType::AAAA)
-                && record.get_class() == answer.get_class()
+    // A conflict renames the host or the service instance, not only the record
+    // that conflicts. So the records of these types move together as a group:
+    // A and AAAA for a hostname, SRV and TXT for an instance name.
+    let group_type_match = |rr_type: RRType| {
+        if is_address {
+            matches!(rr_type, RRType::A | RRType::AAAA)
         } else {
-            record.get_type() == answer.get_type()
-                && record.get_class() == answer.get_class()
-                && !record.rrdata_match(answer.as_ref())
-        };
-
-        if is_conflict {
-            debug!(
-                "found conflict name: '{name}' record: {}: {} PEER: {}",
-                record.get_type(),
-                record.rdata_print(),
-                answer.rdata_print()
-            );
-
-            // create a new name for this record
-            // then remove the old record in probing.
-            let mut new_record = record.clone();
-            let new_name = if is_address {
-                hostname_change(name)
-            } else {
-                name_change(name)
-            };
-            new_record.get_record_mut().set_new_name(new_name);
-            new_records.push(new_record);
-            return false; // old record is dropped from the probe.
+            matches!(rr_type, RRType::SRV | RRType::TXT)
         }
+    };
 
-        true
+    let conflict = probe.records.iter().find(|record| {
+        group_type_match(record.get_type())
+            && record.get_class() == answer.get_class()
+            && (is_address
+                || (record.get_type() == answer.get_type()
+                    && !record.rrdata_match(answer.as_ref())))
+    });
+    let Some(record) = conflict else {
+        return; // no conflict found for this answer.
+    };
+    debug!(
+        "found conflict name: '{name}' record: {}: {} PEER: {}",
+        record.get_type(),
+        record.rdata_print(),
+        answer.rdata_print()
+    );
+
+    let new_name = if is_address {
+        hostname_change(name)
+    } else {
+        name_change(name)
+    };
+
+    let mut new_records = Vec::new();
+    probe.records.retain(|record| {
+        if !group_type_match(record.get_type()) {
+            return true;
+        }
+        new_records.push(record.clone());
+        false
     });
 
-    if new_records.is_empty() {
-        return; // no conflict found for this answer.
+    // The records that already finished probing move too, so that the new
+    // probe has all the records of the new name from the start.
+    if let Some(active_records) = dns_registry.active.get_mut(name) {
+        active_records.retain(|record| {
+            if !group_type_match(record.get_type()) {
+                return true;
+            }
+            // An instance has one SRV and one TXT. The one being probed
+            // replaces the active one, otherwise move the active one to `new_records`.
+            let replaced = !is_address
+                && new_records
+                    .iter()
+                    .any(|r: &DnsRecordBox| r.get_type() == record.get_type());
+            if !replaced {
+                new_records.push(record.clone());
+            }
+            false
+        });
+    }
+
+    for record in new_records.iter_mut() {
+        record.get_record_mut().set_new_name(new_name.clone());
     }
 
     let mut waiting_services = probe.waiting_services.clone();
+    if probe.records.is_empty() {
+        dns_registry.probing.remove(name); // nothing left to probe.
+    }
 
-    // The address records of this host that already finished probing
-    // also move to the new hostname, so that the new probe has all of
-    // the host's addresses.
     if is_address {
-        if let Some(active_records) = dns_registry.active.get_mut(name) {
-            active_records.retain(|record| {
-                if matches!(record.get_type(), RRType::A | RRType::AAAA) {
-                    let mut new_record = record.clone();
-                    new_record
-                        .get_record_mut()
-                        .set_new_name(hostname_change(name));
-                    new_records.push(new_record);
-                    return false;
-                }
-                true
-            });
-        }
-
         // A new hostname affects every service on the host, not only
         // the ones waiting on this probe. Note: must run before
         // `name_changes` is updated below, while `name` still resolves.
@@ -6373,12 +6384,15 @@ mod tests {
             CLASS_CACHE_FLUSH, CLASS_IN, FLAGS_AA, FLAGS_QR_QUERY, FLAGS_QR_RESPONSE,
             LEGACY_UNICAST_MAX_TTL,
         },
-        service_daemon::{add_answer_of_service, check_hostname},
+        service_daemon::{
+            add_answer_of_service, check_hostname, check_probing, handle_answer_conflict,
+            handle_expired_probes, prepare_announce,
+        },
         service_info::{DnsRegistry, Probe, ServiceStatus},
     };
     use if_addrs::{IfAddr, Ifv4Addr, Ifv6Addr, Interface};
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{BinaryHeap, HashMap, HashSet},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
         thread,
         time::{Duration, Instant, SystemTime},
@@ -9655,6 +9669,138 @@ mod tests {
         // A peer on the link is still a conflict.
         daemon.conflict_handler(&response(peer), index);
         assert_eq!(current_hostname(&daemon), "conflict560-2.local.");
+    }
+
+    /// An interface, a service that is being probed on it, and its registry.
+    fn probing_service_fixture() -> (MyIntf, HashMap<String, ServiceInfo>, DnsRegistry) {
+        let addr = Ipv4Addr::new(192, 168, 1, 10);
+        let intf = MyIntf {
+            name: "dummy0".to_string(),
+            index: 1,
+            addrs: HashSet::from([test_ifaddr_v4(addr)]),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+        let service = ServiceInfo::new(
+            "_srv-txt._tcp.local.",
+            "instance",
+            "srv-txt.local.",
+            IpAddr::V4(addr),
+            8080,
+            None,
+        )
+        .unwrap();
+        let mut registry = DnsRegistry::new();
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_none());
+        let services = HashMap::from([(service.get_fullname().to_lowercase(), service)]);
+        (intf, services, registry)
+    }
+
+    /// A peer answers with its own SRV record for `name`.
+    fn peer_claims_instance(
+        name: &str,
+        intf: &MyIntf,
+        services: &mut HashMap<String, ServiceInfo>,
+        registry: &mut DnsRegistry,
+    ) {
+        let answer = DnsSrv::new(
+            name,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            0,
+            0,
+            8080,
+            "peer.local.".to_string(),
+        )
+        .boxed();
+        let mut timers = BinaryHeap::new();
+        handle_answer_conflict(&answer, intf, registry, services, &mut timers, intf.index);
+    }
+
+    fn record_types(records: &[DnsRecordBox]) -> Vec<RRType> {
+        records.iter().map(|r| r.get_type()).collect()
+    }
+
+    /// A conflict on the SRV record renames the instance, so the TXT record moves
+    /// to the new name too, even if the peer has the same TXT. Otherwise TXT joins
+    /// the new probe after its first packet was sent, and the probe then loses the
+    /// tiebreak to that packet when it loops back.
+    #[test]
+    fn test_instance_conflict_renames_srv_and_txt() {
+        let (intf, mut services, mut registry) = probing_service_fixture();
+        let service = services.values().next().unwrap().clone();
+        let fullname = service.get_fullname();
+
+        // Two peers claim the original name and the next one.
+        let mut name = fullname.to_string();
+        for _ in 0..2 {
+            peer_claims_instance(&name, &intf, &mut services, &mut registry);
+            assert!(!registry.probing.contains_key(&name));
+            name = name_change(&name);
+            assert_eq!(registry.resolve_name(fullname), name);
+            let probe = &registry.probing[&name];
+            assert_eq!(record_types(&probe.records), [RRType::TXT, RRType::SRV]);
+            assert!(probe.waiting_services.contains(fullname));
+        }
+        assert_eq!(name, "instance (3)._srv-txt._tcp.local.");
+
+        // Send the first probe of the new name.
+        let now = Instant::now();
+        let probe = registry.probing.get_mut(&name).unwrap();
+        probe.start_time = now - Duration::from_millis(10);
+        probe.next_send = probe.start_time;
+        let (out, _) = check_probing(&mut registry, &mut BinaryHeap::new(), now);
+        let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        let looped_back = DnsIncoming::new(packet, (&intf).into()).unwrap();
+        assert!(looped_back.is_probe());
+
+        // Another probe that the service waits on finishes before the packet
+        // loops back. The records being probed must not change.
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_none());
+        let probe = registry.probing.get_mut(&name).unwrap();
+        assert_eq!(record_types(&probe.records), [RRType::TXT, RRType::SRV]);
+        assert_eq!(probe.tiebreaking(&looped_back, &name), None);
+
+        // When the probes finish, the service is ready under the new name.
+        for probe in registry.probing.values_mut() {
+            probe.start_time = now - Duration::from_millis(1000);
+            probe.next_send = probe.start_time;
+        }
+        let (_, expired) = check_probing(&mut registry, &mut BinaryHeap::new(), now);
+        let waiting = handle_expired_probes(expired, &intf.name, &mut registry, &mut Vec::new());
+        assert!(waiting.contains(fullname));
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_some());
+        assert_eq!(
+            record_types(&registry.active[&name]),
+            [RRType::TXT, RRType::SRV]
+        );
+        assert!(!registry.active.contains_key(fullname));
+    }
+
+    /// After a hostname rename only SRV is probed again, as TXT did not change.
+    /// If the instance is renamed then, the active TXT moves too.
+    #[test]
+    fn test_instance_conflict_renames_active_txt() {
+        let (intf, mut services, mut registry) = probing_service_fixture();
+        let fullname = services.values().next().unwrap().get_fullname().to_string();
+        let expired = registry.probing.keys().cloned().collect();
+        handle_expired_probes(expired, &intf.name, &mut registry, &mut Vec::new());
+        assert!(registry.probing.is_empty());
+
+        assert!(registry.update_hostname("srv-txt.local.", "srv-txt-2.local.", Instant::now()));
+        assert_eq!(
+            record_types(&registry.probing[&fullname].records),
+            [RRType::SRV]
+        );
+        assert_eq!(record_types(&registry.active[&fullname]), [RRType::TXT]);
+
+        peer_claims_instance(&fullname, &intf, &mut services, &mut registry);
+        assert!(!registry.probing.contains_key(&fullname));
+        assert!(registry.active[&fullname].is_empty());
+        assert_eq!(
+            record_types(&registry.probing[&name_change(&fullname)].records),
+            [RRType::TXT, RRType::SRV]
+        );
     }
 
     /// Finishes all probes on `index` and wakes up the services waiting on them.
