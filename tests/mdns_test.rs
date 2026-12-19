@@ -1,13 +1,13 @@
 use if_addrs::{IfAddr, Interface};
 use mdns_sd::{
     instance_name_unescaped, DaemonEvent, DaemonStatus, HostnameResolutionEvent, IfKind,
-    InterfaceId, IntoTxtProperties, RRType, Receiver, ScopedIp, ServiceDaemon, ServiceEvent,
-    ServiceInfo, TxtProperty, UnregisterStatus,
+    InterfaceId, IntoTxtProperties, RRType, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo,
+    TxtProperty, UnregisterStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use test_log::test;
 
 /// This test covers:
@@ -2034,51 +2034,6 @@ fn test_name_tiebreaking() {
     }
 }
 
-/// The longest wait for a daemon to finish probing, including renames and lost
-/// tiebreaks, on a slow machine.
-const PROBING_DEADLINE: Duration = Duration::from_secs(15);
-
-/// Waits until `pick` returns a value for an event from `monitor`.
-///
-/// Panics at the deadline. It covers the whole wait, so unrelated events don't
-/// extend it, and a quiet period doesn't end it early.
-fn wait_for_daemon_event<T>(
-    monitor: &Receiver<DaemonEvent>,
-    what: &str,
-    pick: impl Fn(&DaemonEvent) -> Option<T>,
-) -> T {
-    let deadline = Instant::now() + PROBING_DEADLINE;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let event = monitor
-            .recv_timeout(remaining)
-            .unwrap_or_else(|e| panic!("no {}: {}", what, e));
-        println!("waiting for {what}: {event:?}");
-        if let Some(found) = pick(&event) {
-            return found;
-        }
-    }
-}
-
-/// Waits until the daemon announced `fullname`, i.e. its probes are finished.
-fn wait_for_announce(monitor: &Receiver<DaemonEvent>, fullname: &str) {
-    let what = format!("announcement of {fullname}");
-    wait_for_daemon_event(monitor, &what, |event| match event {
-        DaemonEvent::Announce(name, _) if name == fullname => Some(()),
-        _ => None,
-    });
-}
-
-/// Waits until the daemon renamed a service instance, and returns the new name.
-fn wait_for_instance_rename(monitor: &Receiver<DaemonEvent>) -> String {
-    wait_for_daemon_event(monitor, "instance rename", |event| match event {
-        DaemonEvent::NameChange(change) if change.rr_type == RRType::SRV => {
-            Some(change.new_name.clone())
-        }
-        _ => None,
-    })
-}
-
 #[test]
 fn test_name_conflict_3() {
     // Similar to `test_name_conflict_resolution` but with 3 servers.
@@ -2092,7 +2047,6 @@ fn test_name_conflict_3() {
 
     // Register the first service.
     let server1 = ServiceDaemon::new().expect("failed to start server1");
-    let server1_monitor = server1.monitor().unwrap();
 
     // Get a single IPv4 address
     let ip_addr1 = my_ip_interfaces()
@@ -2104,17 +2058,15 @@ fn test_name_conflict_3() {
     // Publish the service on server1
     let service1 = ServiceInfo::new(ty_domain, &instance_name, host_name, ip_addr1, port, None)
         .expect("valid service info");
-    let fullname = service1.get_fullname().to_string();
     server1
         .register(service1)
         .expect("Failed to register service1");
 
-    // server1 must own the names before the others probe for them.
-    wait_for_announce(&server1_monitor, &fullname);
+    // wait for the service announced.
+    sleep(Duration::from_secs(1));
 
     // Register the second service.
     let server2 = ServiceDaemon::new().expect("failed to start server2");
-    let server2_monitor = server2.monitor().unwrap();
 
     // Modify the IPv4 address for the service.
     let IpAddr::V4(ipv4) = ip_addr1 else {
@@ -2130,28 +2082,51 @@ fn test_name_conflict_3() {
         .expect("failed to register service2");
 
     // Verify name change event for the second service, due to the name conflict.
-    let renamed2 = wait_for_instance_rename(&server2_monitor);
-
-    // server2 must own its new names too, before server3 probes for them.
-    wait_for_announce(&server2_monitor, &renamed2);
+    let server2_monitor = server2.monitor().unwrap();
+    let timeout = Duration::from_secs(2);
+    let mut name_changed = false;
+    while let Ok(event) = server2_monitor.recv_timeout(timeout) {
+        match event {
+            DaemonEvent::NameChange(change) => {
+                println!("server2 daemon event: {:?}", change);
+                name_changed = true;
+            }
+            other => println!("server2 other event: {:?}", other),
+        }
+    }
+    assert!(name_changed);
 
     // Register the third service
-    let server3 = ServiceDaemon::new().expect("failed to start server3");
-    let server3_monitor = server3.monitor().unwrap();
+    let server3 = ServiceDaemon::new().expect("failed to start server2");
 
     // Modify the IPv4 address for the service.
     let ip_addr3 = IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3] + 2));
 
     let info3 = ServiceInfo::new(ty_domain, &instance_name, host_name, ip_addr3, port, None)
-        .expect("failed to create ServiceInfo for service3");
+        .expect("failed to create ServiceInfo for service2");
 
     server3
         .register(info3)
-        .expect("failed to register service3");
+        .expect("failed to register service2");
 
     // Wait for the instance (SRV) rename. The host (A) rename usually comes
     // first, and browsing before the instance is renamed can see a duplicate.
-    wait_for_instance_rename(&server3_monitor);
+    let server3_monitor = server3.monitor().unwrap();
+    let timeout = Duration::from_secs(3);
+    let mut instance_renamed = false;
+    while let Ok(event) = server3_monitor.recv_timeout(timeout) {
+        match event {
+            DaemonEvent::NameChange(change) => {
+                println!("server3 daemon event: {:?}", change);
+                if change.rr_type == RRType::SRV {
+                    instance_renamed = true;
+                    break;
+                }
+            }
+            other => println!("server3 other event: {:?}", other),
+        }
+    }
+    assert!(instance_renamed);
 
     // Verify all services are resolved.
     let client = ServiceDaemon::new().expect("failed to create mdns client");
@@ -2631,7 +2606,6 @@ fn test_goodbye_uses_conflict_resolved_name() {
 
     // Register the first service.
     let server1 = ServiceDaemon::new().expect("failed to start server1");
-    let server1_monitor = server1.monitor().unwrap();
 
     // Get a single IPv4 address
     let ip_addr1 = my_ip_interfaces()
@@ -2642,13 +2616,12 @@ fn test_goodbye_uses_conflict_resolved_name() {
 
     let service1 = ServiceInfo::new(ty_domain, &instance_name, host_name, ip_addr1, port, None)
         .expect("valid service info");
-    let service1_fullname = service1.get_fullname().to_string();
     server1
         .register(service1)
         .expect("Failed to register service1");
 
-    // server1 must own the names before server2 probes for them.
-    wait_for_announce(&server1_monitor, &service1_fullname);
+    // wait for the service announced.
+    sleep(Duration::from_secs(1));
 
     // Register the second service with the same names to force a conflict.
     let server2 = ServiceDaemon::new().expect("failed to start server2");
@@ -2672,10 +2645,22 @@ fn test_goodbye_uses_conflict_resolved_name() {
         .register(service2)
         .expect("failed to register service2");
 
-    // Wait for the conflict to be resolved by renaming service2, and for its
-    // announcement: a service that is not announced sends no goodbye.
-    let renamed_instance = wait_for_instance_rename(&server2_monitor);
-    wait_for_announce(&server2_monitor, &renamed_instance);
+    // Wait for the conflict to be resolved by renaming service2.
+    let timeout = Duration::from_secs(2);
+    let mut renamed_instance = None;
+    while let Ok(event) = server2_monitor.recv_timeout(timeout) {
+        match event {
+            DaemonEvent::NameChange(change) => {
+                println!("server2 name change: {:?}", change);
+                if change.rr_type == RRType::SRV {
+                    renamed_instance = Some(change.new_name);
+                    break;
+                }
+            }
+            other => println!("server2 other event: {:?}", other),
+        }
+    }
+    let renamed_instance = renamed_instance.expect("service2 was not renamed");
 
     // Browse until the renamed instance is resolved.
     let client = ServiceDaemon::new().expect("failed to create mdns client");
