@@ -1147,7 +1147,6 @@ impl Probe {
     /// Compares with `incoming` records. Postpone probe and retry if we yield.
     ///
     /// Returns the time of the retry if we yield. The caller needs a timer for it.
-    #[must_use]
     pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) -> Option<Instant> {
         let now = Instant::now();
 
