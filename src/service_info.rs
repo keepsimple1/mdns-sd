@@ -1145,14 +1145,16 @@ impl Probe {
     }
 
     /// Compares with `incoming` records. Postpone probe and retry if we yield.
-    pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) {
+    ///
+    /// Returns the time of the retry if we yield. The caller needs a timer for it.
+    pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) -> Option<Instant> {
         let now = Instant::now();
 
         // Only do tiebreaking if probe already started.
         // This check also helps avoid redo tiebreaking if start time
         // was postponed.
         if self.start_time >= now {
-            return;
+            return None;
         }
 
         let incoming: Vec<_> = msg
@@ -1192,10 +1194,12 @@ impl Probe {
             cmp::Ordering::Less => {
                 debug!("tiebreaking '{probe_name}': LOST, will wait for one second",);
                 self.start_time = now + Duration::from_millis(1000); // wait and restart.
-                self.next_send = now + Duration::from_millis(1000);
+                self.next_send = self.start_time;
+                Some(self.next_send)
             }
             ordering => {
                 debug!("tiebreaking '{probe_name}': {:?}", ordering);
+                None
             }
         }
     }

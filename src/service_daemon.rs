@@ -4091,7 +4091,10 @@ impl Zeroconf {
                 // Simultaneous Probe Tiebreaking (RFC 6762 section 8.2)
                 if qtype == RRType::ANY && msg.is_probe() {
                     if let Some(probe) = dns_registry.probing.get_mut(q_name) {
-                        probe.tiebreaking(msg, q_name);
+                        // Nothing else may wake us up for the retry.
+                        if let Some(retry_time) = probe.tiebreaking(msg, q_name) {
+                            self.timers.push(Reverse(retry_time));
+                        }
                     }
                 }
 
@@ -7477,6 +7480,62 @@ mod tests {
         let respond = super::Counter::Respond.to_string();
         assert_eq!(daemon.counters.get(&respond), Some(&1));
         assert!(daemon.delayed_responses.is_empty());
+    }
+
+    /// RFC 6762 section 8.2: a probe that lost a tiebreak is retried after one
+    /// second. That needs a timer: on a quiet network nothing else wakes up the
+    /// daemon in time.
+    #[test]
+    fn test_lost_tiebreak_schedules_retry() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let hostname = "lost-tiebreak.local.";
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let service = ServiceInfo::new(
+            "_lost-tiebreak._udp.local.",
+            "instance",
+            hostname,
+            address,
+            8080,
+            None,
+        )
+        .unwrap();
+        daemon.register_service(service);
+
+        // Our probe is in progress, and no timer is left.
+        let now = Instant::now();
+        let registry = daemon.dns_registry_map.get_mut(&index).unwrap();
+        registry.probing.get_mut(hostname).unwrap().start_time = now - Duration::from_millis(100);
+        daemon.timers.clear();
+
+        // A peer probes for the same name with a later address, so it wins.
+        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+        out.add_question(hostname, RRType::ANY);
+        out.add_authority(
+            DnsAddress::new(
+                hostname,
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                interface.clone(),
+            )
+            .boxed(),
+        );
+        let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        daemon.handle_query(
+            DnsIncoming::new(packet, interface).unwrap(),
+            index,
+            (address, daemon.port).into(),
+            IpAddr::V4(GROUP_ADDR_V4),
+        );
+
+        let next_send = daemon.dns_registry_map[&index].probing[hostname].next_send;
+        assert!(next_send >= now + Duration::from_millis(1000));
+        assert_eq!(daemon.peek_earliest_timer(), Some(next_send));
     }
 
     const HTTP_SERVICE_TYPE: &str = "_http._tcp.local.";
