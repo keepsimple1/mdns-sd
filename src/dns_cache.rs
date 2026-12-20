@@ -36,11 +36,11 @@ impl BitOr for IpType {
     }
 }
 
-/// The result of removing records on a specific interface.
-pub(crate) struct IntfRemovalResult {
-    /// Map of ty_domain -> set of fully removed instance names (PTR gone).
+/// The result of removing records on a specific interface, or expired records.
+pub(crate) struct RemovalResult {
+    /// Map of ty_domain -> set of fully removed instance names.
     pub(crate) removed_instances: HashMap<String, HashSet<String>>,
-    /// Set of instance names that lost records but still have PTR entries.
+    /// Set of instance names that lost records but are still there.
     pub(crate) modified_instances: HashSet<String>,
 }
 
@@ -51,6 +51,10 @@ pub(crate) struct DnsRecordIntf {
 }
 
 /// A cache for all types of DNS records.
+///
+/// Records are kept per interface: the same record received on two interfaces has
+/// two entries. They can come from two different hosts, as names only need to be
+/// unique on one link (RFC 6762 section 14).
 pub(crate) struct DnsCache {
     /// DnsPointer records indexed by ty_domain
     ptr: HashMap<String, Vec<DnsRecordIntf>>,
@@ -64,9 +68,6 @@ pub(crate) struct DnsCache {
     /// DnsAddr records indexed by the hostname in lowercase.
     addr: HashMap<String, Vec<DnsRecordIntf>>,
 
-    /// A reverse lookup table from "instance fullname" to "subtype PTR name"
-    subtype: HashMap<String, String>,
-
     /// Negative responses:
     /// A map from "instance fullname" to DnsNSec.
     nsec: HashMap<String, Vec<DnsRecordIntf>>,
@@ -79,7 +80,6 @@ impl DnsCache {
             srv: HashMap::new(),
             txt: HashMap::new(),
             addr: HashMap::new(),
-            subtype: HashMap::new(),
             nsec: HashMap::new(),
         }
     }
@@ -109,12 +109,84 @@ impl DnsCache {
         self.nsec.values().map(|v| v.len()).sum()
     }
 
+    /// Count the subtype PTR records (`<sub>._sub.<type>`) in the cache.
     pub(crate) fn subtype_count(&self) -> usize {
-        self.subtype.len()
+        self.ptr
+            .iter()
+            .filter(|(name, _)| split_sub_domain(name).1.is_some())
+            .map(|(_, records)| records.len())
+            .sum()
+    }
+
+    /// Returns the subtypes (`<sub>._sub.<ty_domain>`) that have a PTR record
+    /// pointing to `instance` that does not expire soon.
+    ///
+    /// A goodbye is cached with TTL 1, so a withdrawn subtype is left out at once.
+    pub(crate) fn live_subtypes(
+        &self,
+        primary_type: &str,
+        instance: &str,
+        now: Instant,
+    ) -> HashSet<String> {
+        self.ptr
+            .iter()
+            .filter(|(name, _)| matches!(split_sub_domain(name), (ty, Some(_subtype)) if ty == primary_type))
+            .filter(|(_, records)| {
+                records.iter().any(|r| {
+                    !r.record.expires_soon(now)
+                        && r.record
+                            .any()
+                            .downcast_ref::<DnsPointer>()
+                            .is_some_and(|ptr| ptr.alias() == instance)
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns `(primary service type, instance)` for each subtype PTR record that
+    /// has expired at `now` and was not a goodbye (TTL 1), unless another interface
+    /// still has the same PTR record.
+    ///
+    /// Call this before [`evict_expired_services`](Self::evict_expired_services).
+    /// A goodbye is reported when it is received, so it is left out here.
+    pub(crate) fn expired_subtype_ptrs(&self, now: Instant) -> HashSet<(String, String)> {
+        let mut expired = HashSet::new();
+        for (name, records) in self.ptr.iter() {
+            let (primary_type, Some(_)) = split_sub_domain(name) else {
+                continue;
+            };
+            for r in records {
+                let record = r.record.get_record();
+                if !record.is_expired(now) || record.get_ttl() <= 1 {
+                    continue;
+                }
+                if let Some(ptr) = r.record.any().downcast_ref::<DnsPointer>() {
+                    let on_other_intf = records.iter().any(|other| {
+                        !other.record.get_record().is_expired(now)
+                            && ptr_alias(other) == Some(ptr.alias())
+                    });
+                    if !on_other_intf {
+                        expired.insert((primary_type.to_string(), ptr.alias().to_string()));
+                    }
+                }
+            }
+        }
+        expired
     }
 
     pub(crate) fn get_ptr(&self, ty_domain: &str) -> Option<&Vec<DnsRecordIntf>> {
         self.ptr.get(ty_domain)
+    }
+
+    /// Returns whether a PTR record from `name` to `instance` is cached for any
+    /// interface and does not expire soon.
+    pub(crate) fn has_live_ptr(&self, name: &str, instance: &str, now: Instant) -> bool {
+        self.get_ptr(name).is_some_and(|records| {
+            records
+                .iter()
+                .any(|r| !r.record.expires_soon(now) && ptr_alias(r) == Some(instance))
+        })
     }
 
     pub(crate) fn get_srv(&self, fullname: &str) -> Option<&Vec<DnsRecordIntf>> {
@@ -127,11 +199,6 @@ impl DnsCache {
 
     pub(crate) fn get_addr(&self, hostname: &str) -> Option<&Vec<DnsRecordIntf>> {
         self.addr.get(&hostname.to_lowercase())
-    }
-
-    /// A reverse lookup table from "instance fullname" to "subtype PTR name"
-    pub(crate) fn get_subtype(&self, fullname: &str) -> Option<&String> {
-        self.subtype.get(fullname)
     }
 
     /// Returns the list of instances that has `host` as its hostname.
@@ -202,8 +269,13 @@ impl DnsCache {
             };
 
             // Will verify addresses for the hostname.
-            query_vec.push((srv_record.host().to_string(), RRType::A));
-            query_vec.push((srv_record.host().to_string(), RRType::AAAA));
+            // The same host can be in the SRV records of several interfaces.
+            for rr_type in [RRType::A, RRType::AAAA] {
+                let query = (srv_record.host().to_string(), rr_type);
+                if !query_vec.contains(&query) {
+                    query_vec.push(query);
+                }
+            }
 
             if let Some(new_expire) = expire_at {
                 if let Some(addrs) = self.addr.get_mut(srv_record.host()) {
@@ -222,6 +294,10 @@ impl DnsCache {
     /// Returns `None` if `incoming` is invalid / unrecognized, otherwise returns
     /// (a new record, true) or (existing record with TTL updated, false).
     ///
+    /// Records are kept per interface. If `incoming` is new on `intf` but another
+    /// interface already has the same record, it is added and returned with `false`,
+    /// because listeners already know its content.
+    ///
     /// If you need to add new timers for related records, push into `timers`.
     pub(crate) fn add_or_update(
         &mut self,
@@ -231,20 +307,6 @@ impl DnsCache {
         is_for_us: bool,
     ) -> Option<(&DnsRecordIntf, bool)> {
         let entry_name = incoming.get_name().to_string();
-
-        // If it is PTR with subtype, store a mapping from the instance fullname
-        // to the subtype in this cache.
-        if incoming.get_type() == RRType::PTR && is_for_us {
-            let (_, subtype_opt) = split_sub_domain(&entry_name);
-            if let Some(subtype) = subtype_opt {
-                if let Some(ptr) = incoming.any().downcast_ref::<DnsPointer>() {
-                    if !self.subtype.contains_key(ptr.alias()) {
-                        self.subtype
-                            .insert(ptr.alias().to_string(), subtype.to_string());
-                    }
-                }
-            }
-        }
 
         // Look up the existing records without creating an entry yet.
         let entry_name_lower = entry_name.to_lowercase();
@@ -282,15 +344,17 @@ impl DnsCache {
             _ => return None,
         };
 
+        let src_intf = InterfaceId::from(intf);
+
         if incoming.get_cache_flush() {
-            apply_cache_flush(&incoming, record_vec, timers);
+            apply_cache_flush(&incoming, &src_intf, record_vec, timers);
         }
 
         // update TTL for existing record or create a new record.
         let (idx, updated) = match record_vec
             .iter_mut()
             .enumerate()
-            .find(|(_idx, r)| r.record.matches(incoming.as_ref()))
+            .find(|(_idx, r)| r.src_intf == src_intf && r.record.matches(incoming.as_ref()))
         {
             Some((i, r)) => {
                 // It is possible that this record was just updated in cache_flush
@@ -299,39 +363,59 @@ impl DnsCache {
                 (i, false)
             }
             None => {
+                let now = Instant::now();
+                let on_other_intf = record_vec
+                    .iter()
+                    .any(|r| !r.record.expires_soon(now) && r.record.matches(incoming.as_ref()));
                 let new_record = DnsRecordIntf {
                     record: incoming,
-                    src_intf: intf.into(),
+                    src_intf,
                 };
-                record_vec.insert(0, new_record); // A new record.
-                (0, true)
+                if on_other_intf {
+                    // Add it last: the first live record is the one reported to
+                    // listeners, and that should not change here.
+                    record_vec.push(new_record);
+                    (record_vec.len() - 1, false)
+                } else {
+                    record_vec.insert(0, new_record); // A new record.
+                    (0, true)
+                }
             }
         };
 
         Some((record_vec.get(idx).unwrap(), updated))
     }
 
-    /// Remove a record from the cache if exists, otherwise no-op
-    pub(crate) fn remove(&mut self, record: &DnsRecordBox) -> bool {
+    /// Removes a record received on interface `if_index` from the cache if exists,
+    /// otherwise no-op.
+    ///
+    /// Returns true if it was removed and no other interface has the same record.
+    pub(crate) fn remove(&mut self, record: &DnsRecordBox, if_index: u32) -> bool {
         let mut found = false;
+        let mut on_other_intf = false;
         let record_name = record.get_name();
         let record_vec = match record.get_type() {
             RRType::PTR => self.ptr.get_mut(record_name),
             RRType::SRV => self.srv.get_mut(record_name),
             RRType::TXT => self.txt.get_mut(record_name),
             RRType::A | RRType::AAAA => self.addr.get_mut(record_name),
-            _ => return found,
+            _ => return false,
         };
         if let Some(record_vec) = record_vec {
-            record_vec.retain(|x| match x.record.matches(record.as_ref()) {
-                true => {
+            record_vec.retain(|x| {
+                if !x.record.matches(record.as_ref()) {
+                    return true;
+                }
+                if x.src_intf.index == if_index {
                     found = true;
                     false
+                } else {
+                    on_other_intf = true;
+                    true
                 }
-                false => true,
             });
         }
-        found
+        found && !on_other_intf
     }
 
     /// Ages every cached record by `elapsed`, so that time the system spent
@@ -379,33 +463,31 @@ impl DnsCache {
         removed
     }
 
-    /// Evicts expired PTR and SRV, TXT records for each ty_domain in the cache, and
-    /// returns the set of expired instance names for each ty_domain.
+    /// Evicts expired PTR and SRV, TXT records for each ty_domain in the cache.
     ///
-    /// An instance in the returned set indicates its PTR and/or SRV record has expired.
-    pub(crate) fn evict_expired_services(
-        &mut self,
-        now: Instant,
-    ) -> HashMap<String, HashSet<String>> {
-        let mut expired_instances = HashMap::new();
+    /// `removed_instances` in the result has the instances whose last PTR and/or last
+    /// SRV record has expired, i.e. no interface has one anymore.
+    ///
+    /// `modified_instances` has the instances whose SRV or TXT record in use has
+    /// expired, and a different one, e.g. from another interface, is now in use.
+    pub(crate) fn evict_expired_services(&mut self, now: Instant) -> RemovalResult {
+        let mut removed_instances = HashMap::new();
+        let mut modified_instances = HashSet::new();
 
         // Check all ty_domain in the cache by following all PTR records, regardless
         // if the ty_domain is actively queried or not.
         for (ty_domain, ptr_records) in self.ptr.iter_mut() {
             for ptr in ptr_records.iter() {
-                if let Some(dns_ptr) = ptr.record.any().downcast_ref::<DnsPointer>() {
-                    let instance_name = dns_ptr.alias();
-
+                if let Some(instance_name) = ptr_alias(ptr) {
                     // evict expired SRV records of this instance
                     if let Some(srv_records) = self.srv.get_mut(instance_name) {
-                        srv_records.retain(|srv| {
-                            let expired = srv.record.get_record().is_expired(now);
-                            !expired
-                        });
+                        if evict_expired_records(srv_records, now) {
+                            modified_instances.insert(instance_name.to_string());
+                        }
 
                         if srv_records.is_empty() {
                             debug!("expired SRV for {}: {:?}", ty_domain, instance_name);
-                            expired_instances
+                            removed_instances
                                 .entry(ty_domain.to_string())
                                 .or_insert_with(HashSet::new)
                                 .insert(instance_name.to_string());
@@ -417,28 +499,51 @@ impl DnsCache {
 
                     // evict expired TXT records of this instance
                     if let Some(txt_records) = self.txt.get_mut(instance_name) {
-                        txt_records.retain(|txt| !txt.record.get_record().is_expired(now))
+                        if evict_expired_records(txt_records, now) {
+                            modified_instances.insert(instance_name.to_string());
+                        }
                     }
                 }
             }
 
             // evict expired PTR records
+            let mut expired_instances = HashSet::new();
             ptr_records.retain(|x| {
                 let expired = x.record.get_record().is_expired(now);
                 if expired {
-                    if let Some(dns_ptr) = x.record.any().downcast_ref::<DnsPointer>() {
-                        trace!("expired PTR: domain:{ty_domain} record: {:?}", dns_ptr);
-                        expired_instances
-                            .entry(ty_domain.to_string())
-                            .or_insert_with(HashSet::new)
-                            .insert(dns_ptr.alias().to_string());
+                    if let Some(instance_name) = ptr_alias(x) {
+                        trace!("expired PTR: domain:{ty_domain} record: {:?}", x.record);
+                        expired_instances.insert(instance_name.to_string());
                     }
                 }
                 !expired
             });
+
+            // An instance is still there if another interface has its PTR.
+            if !expired_instances.is_empty() {
+                for instance_name in ptr_records.iter().filter_map(ptr_alias) {
+                    expired_instances.remove(instance_name);
+                }
+            }
+            if !expired_instances.is_empty() {
+                removed_instances
+                    .entry(ty_domain.to_string())
+                    .or_insert_with(HashSet::new)
+                    .extend(expired_instances);
+            }
         }
 
-        expired_instances
+        // Remove PTR names that have no records left. Otherwise the cache keeps a key
+        // for every name it has ever seen, which would grow without bound.
+        self.ptr.retain(|_, records| !records.is_empty());
+
+        // Without any SRV record left, the instance is removed, not modified.
+        modified_instances.retain(|instance| self.srv.contains_key(instance));
+
+        RemovalResult {
+            removed_instances,
+            modified_instances,
+        }
     }
 
     /// Removes all records of a service type: PTR, SRV, TXT records and any ADDR records
@@ -700,10 +805,23 @@ impl DnsCache {
         // ..a Multicast DNS querier SHOULD NOT include
         // records in the Known-Answer list whose remaining TTL is less than
         // half of their original TTL.
+        //
+        // The known answers are sent on all interfaces, but each interface has its own
+        // copy of a PTR. Include a PTR once, and only if no copy is past its half-life.
+        // Otherwise a fresh copy would suppress the answer that refreshes an old one.
+        let stale: HashSet<&str> = records
+            .iter()
+            .filter(|r| r.record.get_record().halflife_passed(now))
+            .filter_map(ptr_alias)
+            .collect();
+        let mut seen = HashSet::new();
         records
             .iter()
-            .filter(move |r| {
+            .filter(|r| {
                 !r.record.get_record().is_unique() && !r.record.get_record().halflife_passed(now)
+            })
+            .filter(|r| {
+                ptr_alias(r).map_or(true, |alias| !stale.contains(alias) && seen.insert(alias))
             })
             .collect()
     }
@@ -741,10 +859,13 @@ impl DnsCache {
     }
 
     /// Removes all records that were received on `intf_id`.
-    /// Returns a tuple of:
-    /// 1. a map of fully removed instances per ty_domain (PTR gone).
-    /// 2. a set of modified instances that lost records but still have PTR entries.
-    pub(crate) fn remove_records_on_intf(&mut self, intf_id: InterfaceId) -> IntfRemovalResult {
+    ///
+    /// `removed_instances` in the result has, for each ty_domain, the instances whose
+    /// last PTR record was on `intf_id`, i.e. no other interface has one.
+    ///
+    /// `modified_instances` has the other instances that lost SRV or TXT records on
+    /// `intf_id`, or whose host lost address records there.
+    pub(crate) fn remove_records_on_intf(&mut self, intf_id: InterfaceId) -> RemovalResult {
         let mut removed_instances = HashMap::new();
         let mut modified_instances = HashSet::new();
 
@@ -842,17 +963,48 @@ impl DnsCache {
         });
         self.nsec.retain(|_, records| !records.is_empty());
 
-        IntfRemovalResult {
+        RemovalResult {
             removed_instances,
             modified_instances,
         }
     }
 }
 
+/// Returns the instance name that a PTR record points to, or `None` if `r` is not a
+/// PTR record.
+fn ptr_alias(r: &DnsRecordIntf) -> Option<&str> {
+    r.record
+        .any()
+        .downcast_ref::<DnsPointer>()
+        .map(|ptr| ptr.alias())
+}
+
+/// Evicts expired records in `records`, which all have the same name and type.
+///
+/// The first live record is the one in use. Returns true if the one in use has
+/// expired and the next one has different content.
+fn evict_expired_records(records: &mut Vec<DnsRecordIntf>, now: Instant) -> bool {
+    let changed = records
+        .iter()
+        .position(|r| !r.record.expires_soon(now))
+        .is_some_and(|next| {
+            records[..next].iter().any(|r| {
+                r.record.get_record().is_expired(now)
+                    && !r.record.matches(records[next].record.as_ref())
+            })
+        });
+    records.retain(|r| !r.record.get_record().is_expired(now));
+    changed
+}
+
 /// When a record has the cache flush bit set, we need to update the expire time of
 /// existing records of the same type and class per RFC 6762 Section 10.2.
+///
+/// Only the records received on `src_intf`, the interface of `incoming`, are flushed.
+/// On another link, the same name can belong to another host (RFC 6762 section 14).
 fn apply_cache_flush(
     incoming: &DnsRecordBox,
+    src_intf: &InterfaceId,
     existing_records: &mut [DnsRecordIntf],
     timers: &mut Vec<Instant>,
 ) {
@@ -862,30 +1014,18 @@ fn apply_cache_flush(
 
     existing_records.iter_mut().for_each(|r| {
         // When cache flush is asked, we set expire date to 1 second in the future if:
+        // - The record was received on the same interface
         // - The record has the same rclass
         // - The record was created more than 1 second ago.
         // - The record expire is more than 1 second away.
         // Ref: RFC 6762 Section 10.2
         //
         // Note: when the updated record actually expires, it will trigger events properly.
-        let mut should_flush = false;
-
-        if class == r.record.get_class()
+        let should_flush = r.src_intf == *src_intf
+            && class == r.record.get_class()
             && rtype == r.record.get_type()
             && now > r.record.get_created() + Duration::from_millis(1000)
-            && r.record.get_expire() > now + Duration::from_millis(1000)
-        {
-            should_flush = true;
-
-            // additional checks for address records.
-            if rtype == RRType::A || rtype == RRType::AAAA {
-                if let Some(addr) = r.record.any().downcast_ref::<DnsAddress>() {
-                    if let Some(addr_b) = incoming.any().downcast_ref::<DnsAddress>() {
-                        should_flush = addr.interface_id.index == addr_b.interface_id.index;
-                    }
-                }
-            }
-        }
+            && r.record.get_expire() > now + Duration::from_millis(1000);
 
         if should_flush {
             trace!("FLUSH one record: {:?}", r.record);
@@ -902,7 +1042,10 @@ fn apply_cache_flush(
 mod tests {
     use super::*;
     use crate::{
-        dns_parser::{DnsAddress, DnsPointer, DnsRecordExt, DnsSrv, DnsTxt, RRType, CLASS_IN},
+        dns_parser::{
+            DnsAddress, DnsPointer, DnsRecordExt, DnsSrv, DnsTxt, RRType, CLASS_CACHE_FLUSH,
+            CLASS_IN,
+        },
         service_info::MyIntf,
         MAX_PKT_DEFAULT,
     };
@@ -920,11 +1063,8 @@ mod tests {
     }
 
     /// Two interfaces discover the same service instance. All record types are
-    /// stored per name (ty_domain / instance / hostname) as the map key. For
-    /// PTR/SRV/TXT, `matches()` does not include interface_id, so a second
-    /// insert from another interface just resets the TTL — only one Vec entry
-    /// exists per logical record. For ADDR, `matches()` includes interface_id,
-    /// so each interface produces a separate Vec entry under the same hostname.
+    /// stored per name (ty_domain / instance / hostname) as the map key, with a
+    /// separate Vec entry for each interface.
     ///
     /// Setup: PTR, SRV, TXT come from intf_b. ADDR exists on both intf_a and
     /// intf_b (different IPs). Removing intf_a should leave PTR/SRV/TXT intact
@@ -1111,7 +1251,10 @@ mod tests {
             &mut timers,
             true,
         );
-        assert!(cache.evict_expired_services(Instant::now()).is_empty());
+        assert!(cache
+            .evict_expired_services(Instant::now())
+            .removed_instances
+            .is_empty());
 
         let ptr = &cache.get_ptr(ty_domain).unwrap()[0].record;
         let (ptr_expire, ptr_refresh) = (ptr.get_expire(), ptr.get_record().get_refresh_time());
@@ -1122,12 +1265,241 @@ mod tests {
 
         let expired = cache.evict_expired_services(Instant::now());
         assert!(
-            expired[ty_domain].contains(instance),
+            expired.removed_instances[ty_domain].contains(instance),
             "the SRV record ran out during the sleep"
         );
 
         let ptr = &cache.get_ptr(ty_domain).unwrap()[0].record;
         assert_eq!(ptr.get_expire(), ptr_expire - slept);
         assert_eq!(ptr.get_record().get_refresh_time(), ptr_refresh - slept);
+    }
+
+    /// Some devices (e.g. Google Cast) publish a new subtype name every so often
+    /// and let the old ones expire. Once a subtype PTR expires, its entry must
+    /// be gone from the cache, not left behind as an empty `Vec`.
+    #[test]
+    fn test_expired_subtype_ptr_leaves_no_empty_entry() {
+        let ty_domain = "_googlecast._tcp.local.";
+        let sub_a = "_A._sub._googlecast._tcp.local.";
+        let sub_b = "_B._sub._googlecast._tcp.local.";
+        let instance = "cast._googlecast._tcp.local.";
+        let intf = make_intf("en0", 1);
+
+        let mut cache = DnsCache::new();
+        let mut timers = Vec::new();
+        cache.add_or_update(
+            &intf,
+            DnsPointer::new(ty_domain, RRType::PTR, CLASS_IN, 4500, instance.to_string()).boxed(),
+            &mut timers,
+            true,
+        );
+        for sub in [sub_a, sub_b] {
+            cache.add_or_update(
+                &intf,
+                DnsPointer::new(sub, RRType::PTR, CLASS_IN, 120, instance.to_string()).boxed(),
+                &mut timers,
+                true,
+            );
+        }
+        assert_eq!(cache.subtype_count(), 2);
+
+        // Longer than the subtype PTR TTL, shorter than the service type PTR TTL.
+        cache.age_records(Duration::from_secs(200));
+        cache.evict_expired_services(Instant::now());
+
+        assert!(cache.get_ptr(sub_a).is_none());
+        assert!(cache.get_ptr(sub_b).is_none());
+        assert_eq!(cache.subtype_count(), 0);
+        assert_eq!(
+            cache.all_ptr().len(),
+            1,
+            "only the service type PTR is left"
+        );
+        assert_eq!(cache.get_ptr(ty_domain).unwrap().len(), 1);
+    }
+
+    const TY_DOMAIN: &str = "_http._tcp.local.";
+    const INSTANCE: &str = "my-svc._http._tcp.local.";
+    const UNIQUE: u16 = CLASS_IN | CLASS_CACHE_FLUSH;
+
+    fn ptr(ttl: u32) -> DnsRecordBox {
+        DnsPointer::new(TY_DOMAIN, RRType::PTR, CLASS_IN, ttl, INSTANCE.to_string()).boxed()
+    }
+
+    fn srv(port: u16, ttl: u32) -> DnsRecordBox {
+        DnsSrv::new(INSTANCE, UNIQUE, ttl, 0, 0, port, "h.local.".to_string()).boxed()
+    }
+
+    fn txt(ttl: u32) -> DnsRecordBox {
+        DnsTxt::new(INSTANCE, UNIQUE, ttl, vec![0]).boxed()
+    }
+
+    /// Adds `record` as received on `intf`, and returns whether it is reported as new.
+    fn add(cache: &mut DnsCache, intf: &MyIntf, record: DnsRecordBox) -> bool {
+        cache
+            .add_or_update(intf, record, &mut Vec::new(), true)
+            .unwrap()
+            .1
+    }
+
+    /// Returns (interface index, port) of each cached SRV record of `INSTANCE`.
+    fn cached_srv(cache: &DnsCache) -> Vec<(u32, u16)> {
+        cache
+            .get_srv(INSTANCE)
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let srv = r.record.any().downcast_ref::<DnsSrv>().unwrap();
+                (r.src_intf.index, srv.port())
+            })
+            .collect()
+    }
+
+    /// The same record received on two interfaces is kept for each of them, and is
+    /// reported as new only once.
+    #[test]
+    fn test_records_kept_per_interface() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+
+        for record in [|| ptr(4500), || srv(80, 120), || txt(4500)] {
+            assert!(add(&mut cache, &intf_a, record()));
+            assert!(!add(&mut cache, &intf_b, record()));
+            // A repeat refreshes the existing entry.
+            assert!(!add(&mut cache, &intf_a, record()));
+        }
+
+        assert_eq!(cache.ptr_count(), 2);
+        assert_eq!(cache.srv_count(), 2);
+        assert_eq!(cache.txt_count(), 2);
+    }
+
+    /// Another interface getting a record that is already known does not change
+    /// which record is in use, i.e. the first one.
+    #[test]
+    fn test_known_record_on_new_interface_is_added_last() {
+        let intfs = [
+            make_intf("en0", 1),
+            make_intf("en1", 2),
+            make_intf("en2", 3),
+        ];
+        let mut cache = DnsCache::new();
+        assert!(add(&mut cache, &intfs[0], srv(80, 120)));
+        assert!(add(&mut cache, &intfs[1], srv(81, 120)));
+        assert!(!add(&mut cache, &intfs[2], srv(80, 120)));
+        assert_eq!(cached_srv(&cache), vec![(2, 81), (1, 80), (3, 80)]);
+    }
+
+    /// A cache flush only affects records received on the same interface.
+    #[test]
+    fn test_cache_flush_stays_on_its_interface() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+        add(&mut cache, &intf_a, ptr(4500));
+        add(&mut cache, &intf_a, srv(80, 120));
+        add(&mut cache, &intf_b, srv(80, 120));
+
+        // Cache flush spares records received within the last second.
+        cache.age_records(Duration::from_secs(2));
+        add(&mut cache, &intf_a, srv(81, 120));
+        cache.age_records(Duration::from_secs(2));
+
+        let result = cache.evict_expired_services(Instant::now());
+        assert_eq!(cached_srv(&cache), vec![(1, 81), (2, 80)]);
+        assert!(result.removed_instances.is_empty());
+        // The new record was in use already.
+        assert!(result.modified_instances.is_empty());
+    }
+
+    /// An instance is removed only when its last PTR is gone.
+    #[test]
+    fn test_goodbye_on_one_interface_keeps_instance() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+        for intf in [&intf_a, &intf_b] {
+            add(&mut cache, intf, ptr(4500));
+            add(&mut cache, intf, srv(80, 4500));
+        }
+
+        // A goodbye is cached with TTL 1.
+        add(&mut cache, &intf_a, ptr(1));
+        add(&mut cache, &intf_a, srv(80, 1));
+        cache.age_records(Duration::from_secs(2));
+        let result = cache.evict_expired_services(Instant::now());
+        assert!(result.removed_instances.is_empty());
+        // The SRV record of the other interface has the same content.
+        assert!(result.modified_instances.is_empty());
+        assert_eq!(cached_srv(&cache), vec![(2, 80)]);
+
+        add(&mut cache, &intf_b, ptr(1));
+        cache.age_records(Duration::from_secs(2));
+        let result = cache.evict_expired_services(Instant::now());
+        assert!(result.removed_instances[TY_DOMAIN].contains(INSTANCE));
+    }
+
+    /// When the SRV record in use expires and another interface has a different one,
+    /// the instance is modified.
+    #[test]
+    fn test_expired_srv_in_use_modifies_instance() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+        for (intf, port) in [(&intf_a, 80), (&intf_b, 81)] {
+            add(&mut cache, intf, ptr(4500));
+            add(&mut cache, intf, srv(port, 4500));
+        }
+        assert_eq!(cached_srv(&cache), vec![(2, 81), (1, 80)]);
+
+        add(&mut cache, &intf_b, srv(81, 1));
+        cache.age_records(Duration::from_secs(2));
+        let result = cache.evict_expired_services(Instant::now());
+        assert!(result.removed_instances.is_empty());
+        assert!(result.modified_instances.contains(INSTANCE));
+        assert_eq!(cached_srv(&cache), vec![(1, 80)]);
+    }
+
+    /// Removing the interface that received the records first keeps the instance if
+    /// another interface received them too.
+    #[test]
+    fn test_instance_survives_removal_of_one_interface() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+        for intf in [&intf_a, &intf_b] {
+            add(&mut cache, intf, ptr(4500));
+            add(&mut cache, intf, srv(80, 120));
+            add(&mut cache, intf, txt(4500));
+        }
+
+        let result = cache.remove_records_on_intf(InterfaceId::from(&intf_a));
+        assert!(result.removed_instances.is_empty());
+        assert_eq!(cache.ptr_count(), 1);
+        assert_eq!(cached_srv(&cache), vec![(2, 80)]);
+        assert_eq!(cache.txt_count(), 1);
+
+        let result = cache.remove_records_on_intf(InterfaceId::from(&intf_b));
+        assert!(result.removed_instances[TY_DOMAIN].contains(INSTANCE));
+    }
+
+    /// A PTR cached for two interfaces is one known answer, and none at all once one
+    /// of its copies is past its half-life and needs an answer.
+    #[test]
+    fn test_known_answers_with_two_interfaces() {
+        let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
+        let mut cache = DnsCache::new();
+        let count = |cache: &DnsCache| {
+            cache
+                .get_known_answers(TY_DOMAIN, RRType::PTR, Instant::now())
+                .len()
+        };
+
+        add(&mut cache, &intf_a, ptr(4500));
+        add(&mut cache, &intf_b, ptr(4500));
+        assert_eq!(count(&cache), 1);
+
+        cache.age_records(Duration::from_secs(3000));
+        add(&mut cache, &intf_b, ptr(4500));
+        assert_eq!(count(&cache), 0);
+
+        add(&mut cache, &intf_a, ptr(4500));
+        assert_eq!(count(&cache), 1);
     }
 }

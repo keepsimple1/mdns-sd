@@ -1,3 +1,67 @@
+# Version 0.23.1 (2026-12-17)
+
+This is a bug fix release.
+
+## Bug fixes / improvements
+
+- Don't take an address record for our own hostname as a conflict when it comes from
+  another interface, e.g. through a reflector or multicast forwarding. (#571)
+
+## All changes
+
+* `4f50673 2026-12-15` refactoring only: extract handle_answer_conflict (#581) (keepsimple1)
+* `21b5073 2026-12-14` fix: don't take our own address from another interface for a rival's (#571) (keepsimple1)
+
+# Version 0.23.0 (2026-12-13)
+
+## Breaking changes
+
+- Browsing a service type no longer reports a subtype. To get all subtypes of an instance,
+  use the new `browse_with()` with `BrowseOptions::new().with_live_subtypes(true)` and read
+  `ResolvedService::live_subtypes`. (#578)
+- The `cached-subtype` metric now counts cached subtype PTR records. (#576)
+
+## New features
+
+- `ServiceDaemon::browse_with()` browses with `BrowseOptions`. `browse()` is the same
+  as `browse_with()` with the default options. (#578)
+- `BrowseOptions::with_live_subtypes(true)` fills in the new
+  `ResolvedService::live_subtypes`: the subtypes of the instance's primary service type
+  received so far. A new `ServiceResolved` is sent when a subtype is added or removed. (#578)
+- `ResolvedService::get_primary_type()` always returns the primary service type. (#576)
+
+## Bug fixes / improvements
+
+- Answer a PTR query for a subtype with the subtype's PTR. Before, the answer had the
+  service type's PTR, and a browser of only that subtype did not resolve the instance
+  from the reply. (#577)
+- Send SRV, TXT and address records once when a query asks for both a service type
+  and its subtype. (#579)
+- Accept a subtype PTR sent without its service type's PTR in the same packet. (#573)
+- Don't send a delayed PTR reply for a service that was unregistered after the query
+  arrived. The reply is now built when it is sent. (#566)
+- Don't send goodbyes for a service that was never announced on an interface, e.g.
+  one unregistered while still probing. The name may belong to another responder,
+  whose records peers would then drop. (#569)
+- Answer `ANY` questions for a service type, a subtype or the meta-query name with
+  their PTR records, as RFC 6762 section 6.5 asks. (#568)
+- Send answers to probe queries at most once every 250 ms, as RFC 6762 section 6
+  asks, instead of once per probe. (#567)
+
+## All changes
+
+* `8fc3fc2 2026-12-13` fix: send each record once when a query names a service twice (#579) (keepsimple1)
+* `4600b03 2026-12-14` fix: answer subtype PTR queries with the queried name (#577) (shermerL)
+* `02654e1 2026-12-13` feat: add browse_with() to report each instance's live subtypes (#578) (keepsimple1)
+* `f2ead37 2026-12-12` fix: report a subtype only when that subtype is browsed (#576) (keepsimple1)
+* `98c5988 2026-12-11` Prevent delayed PTR replies from advertising unregistered services (#566) (ThankGod Ode)
+* `3a3e4fd 2026-12-10` fix: accept a subtype PTR sent without its service type's PTR (#573) (Valentin Batz)
+* `9aafd54 2026-12-06` fix: don't send goodbyes for a service that was never announced (#569) (keepsimple1)
+* `7f86010 2026-12-04` fix: answer ANY queries for service types (#568) (keepsimple1)
+* `a2e742e 2026-12-03` fix: rate-limit probe defenses with a 250 ms window (#567) (keepsimple1)
+
+Thanks and welcome our new contributors @shermerL and @krnlyng !
+
 # Version 0.22.1 (2026-12-01)
 
 This release has bug fixes and one new feature.

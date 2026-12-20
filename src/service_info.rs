@@ -596,6 +596,7 @@ impl ServiceInfo {
             port: self.port,
             addresses,
             txt_properties: self.txt_properties,
+            live_subtypes: HashSet::new(),
         }
     }
 
@@ -1145,14 +1146,16 @@ impl Probe {
     }
 
     /// Compares with `incoming` records. Postpone probe and retry if we yield.
-    pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) {
+    ///
+    /// Returns the time of the retry if we yield. The caller needs a timer for it.
+    pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) -> Option<Instant> {
         let now = Instant::now();
 
         // Only do tiebreaking if probe already started.
         // This check also helps avoid redo tiebreaking if start time
         // was postponed.
         if self.start_time >= now {
-            return;
+            return None;
         }
 
         let incoming: Vec<_> = msg
@@ -1192,10 +1195,12 @@ impl Probe {
             cmp::Ordering::Less => {
                 debug!("tiebreaking '{probe_name}': LOST, will wait for one second",);
                 self.start_time = now + Duration::from_millis(1000); // wait and restart.
-                self.next_send = now + Duration::from_millis(1000);
+                self.next_send = self.start_time;
+                Some(self.next_send)
             }
             ordering => {
                 debug!("tiebreaking '{probe_name}': {:?}", ordering);
+                None
             }
         }
     }
@@ -1666,7 +1671,11 @@ pub(crate) fn is_unicast_link_local(addr: &Ipv6Addr) -> bool {
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub struct ResolvedService {
-    /// Service type and domain. For example, "_http._tcp.local."
+    /// The browsed name: a service type and domain, for example "_http._tcp.local.",
+    /// or a subtype, for example "_printer._sub._http._tcp.local.".
+    ///
+    /// When browsing a subtype, use [`get_primary_type`](Self::get_primary_type) to get
+    /// the primary service type without the subtype.
     pub ty_domain: String,
 
     /// Optional service subtype and domain.
@@ -1674,6 +1683,10 @@ pub struct ResolvedService {
     /// See RFC6763 section 7.1 about "Subtypes":
     /// <https://datatracker.ietf.org/doc/html/rfc6763#section-7.1>
     /// For example, "_printer._sub._http._tcp.local."
+    ///
+    /// Set only when a subtype was browsed, and then it is that subtype, the same as
+    /// `ty_domain`. When the primary service type was browsed, it is `None`, even if
+    /// the instance also has subtypes.
     pub sub_ty_domain: Option<String>,
 
     /// Full name of the service. For example, "my-service._http._tcp.local."
@@ -1694,6 +1707,18 @@ pub struct ResolvedService {
 
     /// Properties of the service, decoded from TXT record.
     pub txt_properties: TxtProperties,
+
+    /// The subtypes that the instance currently has, for example
+    /// "_printer._sub._http._tcp.local.".
+    ///
+    /// Filled in only when browsing with
+    /// [`BrowseOptions::with_live_subtypes`](crate::BrowseOptions::with_live_subtypes),
+    /// and empty otherwise.
+    ///
+    /// This set has only the subtypes received so far, and a new ResolvedService may be
+    /// sent when a new subtype is discovered or an existing subtype is removed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub live_subtypes: HashSet<String>,
 }
 
 impl ResolvedService {
@@ -1709,6 +1734,15 @@ impl ResolvedService {
     #[inline]
     pub const fn get_subtype(&self) -> &Option<String> {
         &self.sub_ty_domain
+    }
+
+    /// Returns the primary service type, without a subtype.
+    ///
+    /// For example, "_http._tcp.local." both when "_http._tcp.local." and when
+    /// "_printer._sub._http._tcp.local." was browsed.
+    #[inline]
+    pub fn get_primary_type(&self) -> &str {
+        split_sub_domain(&self.ty_domain).0
     }
 
     /// Returns the fullname of the service.
@@ -2591,9 +2625,37 @@ mod tests {
                 port: 1234,
                 addresses,
                 txt_properties: TxtProperties::new(),
+                live_subtypes: HashSet::from(["_printer._sub._http._tcp.local.".to_owned()]),
             };
 
             let json = serde_json::to_value(&service)?;
+
+            let parsed: ResolvedService = serde_json::from_value(json)?;
+
+            assert!(compare(&service, &parsed));
+
+            Ok(())
+        }
+
+        /// JSON written before `live_subtypes` existed still deserializes.
+        #[test]
+        fn test_deserialize_without_live_subtypes() -> Result<(), Box<dyn std::error::Error>> {
+            let service = ResolvedService {
+                ty_domain: "_http._tcp.local.".to_owned(),
+                sub_ty_domain: None,
+                fullname: "example._http._tcp.local.".to_owned(),
+                host: "example.local.".to_owned(),
+                port: 1234,
+                addresses: HashSet::from([ScopedIp::from(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))]),
+                txt_properties: TxtProperties::new(),
+                live_subtypes: HashSet::new(),
+            };
+
+            let mut json = serde_json::to_value(&service)?;
+            json.as_object_mut()
+                .ok_or("not an object")?
+                .remove("live_subtypes")
+                .ok_or("no live_subtypes")?;
 
             let parsed: ResolvedService = serde_json::from_value(json)?;
 
@@ -2610,6 +2672,7 @@ mod tests {
                 && service.port == other.port
                 && service.addresses == other.addresses
                 && service.txt_properties == other.txt_properties
+                && service.live_subtypes == other.live_subtypes
         }
     }
 }
