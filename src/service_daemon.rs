@@ -2947,8 +2947,9 @@ impl Zeroconf {
     /// Sends goodbye packets (TTL 0) for `info` on `intf` via `sock`, and returns the
     /// packet sent, or an empty vec if nothing was sent.
     ///
-    /// Pre-requisite: `info` must already be removed from `self.my_services`: its address
-    /// records are withdrawn only if no service left in `my_services` uses its hostname.
+    /// Pre-requisite: services unregistered earlier must already be gone from
+    /// `self.my_services` and from the announced records, as the host's address records
+    /// are withdrawn only if no other service uses its hostname.
     fn unregister_service(
         &self,
         info: &ServiceInfo,
