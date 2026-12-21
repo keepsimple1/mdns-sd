@@ -3094,29 +3094,12 @@ impl Zeroconf {
 
     /// Sends out a list of `questions` (i.e. DNS questions) via multicast.
     fn send_query_vec(&self, questions: &[(&str, RRType)]) {
-        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
         let now = Instant::now();
-
-        for (name, qtype) in questions {
-            out.add_question(name, *qtype);
-
-            for record in self.cache.get_known_answers(name, *qtype, now) {
-                /*
-                RFC 6762 section 7.1: https://datatracker.ietf.org/doc/html/rfc6762#section-7.1
-                ...
-                    When a Multicast DNS querier sends a query to which it already knows
-                    some answers, it populates the Answer Section of the DNS query
-                    message with those answers.
-                 */
-                trace!("add known answer: {:?}", record.record);
-                let mut new_record = record.record.clone();
-                new_record.get_record_mut().update_ttl(now);
-                out.add_answer_box(new_record);
-            }
-        }
 
         let mut invalid_intf_addrs = HashSet::new();
         for intf in self.my_intfs.values() {
+            let out = query_with_known_answers(&self.cache, questions, &intf.into(), now);
+
             if let Some(sock) = self.ipv4_sock.as_ref() {
                 if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
                     send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
@@ -5793,6 +5776,37 @@ fn send_dns_outgoing(
     )
 }
 
+/// Creates a query for `questions` to be sent on `intf`, with the known answers that
+/// were received on `intf`.
+fn query_with_known_answers(
+    cache: &DnsCache,
+    questions: &[(&str, RRType)],
+    intf: &InterfaceId,
+    now: Instant,
+) -> DnsOutgoing {
+    let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+
+    for (name, qtype) in questions {
+        out.add_question(name, *qtype);
+
+        for record in cache.get_known_answers(name, *qtype, intf, now) {
+            /*
+            RFC 6762 section 7.1: https://datatracker.ietf.org/doc/html/rfc6762#section-7.1
+            ...
+                When a Multicast DNS querier sends a query to which it already knows
+                some answers, it populates the Answer Section of the DNS query
+                message with those answers.
+             */
+            trace!("add known answer: {:?}", record.record);
+            let mut new_record = record.record.clone();
+            new_record.get_record_mut().update_ttl(now);
+            out.add_answer_box(new_record);
+        }
+    }
+
+    out
+}
+
 /// Send an outgoing mDNS query or response, and returns the packet bytes.
 fn send_dns_outgoing_impl(
     out: &DnsOutgoing,
@@ -6368,15 +6382,16 @@ mod tests {
         addr_on_intf_link, answer_hostname_question, check_domain_suffix,
         check_instance_label_length, check_service_name_length, hostname_change,
         ip_address_rr_type, is_off_link_unicast, is_own_address, my_ip_interfaces, name_change,
-        new_multicast_socket, resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name,
-        valid_ip_on_intf, BrowseOptions, DaemonEvent, HostnameResolutionEvent, IfKind,
-        MaxPacketSizeSelection, MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo,
-        GROUP_ADDR_V4, GROUP_ADDR_V6, INITIAL_QUERY_DELAY_MAX_MILLIS,
+        new_multicast_socket, query_with_known_answers, resolve_max_packet_size,
+        send_dns_outgoing_impl, valid_instance_name, valid_ip_on_intf, BrowseOptions, DaemonEvent,
+        HostnameResolutionEvent, IfKind, MaxPacketSizeSelection, MyIntf, SendConfig, ServiceDaemon,
+        ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6, INITIAL_QUERY_DELAY_MAX_MILLIS,
         INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MDNS_PORT,
         MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY, SHARED_RESPONSE_DELAY_MAX_MILLIS,
         SHARED_RESPONSE_DELAY_MIN_MILLIS,
     };
     use crate::{
+        dns_cache::DnsCache,
         dns_parser::{
             escaped_label_wire_len, DnsAddress, DnsEntryExt, DnsIncoming, DnsOutgoing, DnsPointer,
             DnsRecordBox, DnsRecordExt, DnsSrv, DnsTxt, InterfaceId, RRType, ScopedIp,
@@ -11735,6 +11750,63 @@ mod tests {
         // A goodbye for `sub_a` on the second interface: its last copy.
         receive_ptrs_on(&mut zc, index_b, &intf_b, &[(sub_a, 0)], instance, false);
         assert_eq!(resolved_subtypes(&receiver), vec![subtypes(&[sub_b])]);
+    }
+
+    /// The query sent on an interface has only the known answers received on it, so
+    /// that it does not suppress the answers of hosts on that link.
+    #[test]
+    fn test_query_has_known_answers_of_its_interface() {
+        let ty = "_known-on-link._tcp.local.";
+        let make_intf = |name: &str, index| MyIntf {
+            name: name.to_string(),
+            index,
+            addrs: HashSet::new(),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+        let (intf_a, intf_b) = (make_intf("test-a", 1), make_intf("test-b", 2));
+        let intf_new = make_intf("test-new", 3);
+
+        // `shared` is on both links, the others are on one link only.
+        let mut cache = DnsCache::new();
+        for (intf, instance) in [
+            (&intf_a, "shared"),
+            (&intf_a, "only-a"),
+            (&intf_b, "shared"),
+            (&intf_b, "only-b"),
+        ] {
+            let alias = format!("{instance}.{ty}");
+            let ptr = DnsPointer::new(ty, RRType::PTR, CLASS_IN, 4500, alias);
+            cache.add_or_update(intf, Box::new(ptr), &mut Vec::new(), true);
+        }
+
+        // Returns the instances in the known answers of the query sent on `intf`.
+        let known_on = |intf: &MyIntf| {
+            let interface_id = InterfaceId::from(intf);
+            let query = query_with_known_answers(
+                &cache,
+                &[(ty, RRType::PTR)],
+                &interface_id,
+                Instant::now(),
+            );
+            let mut packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            assert_eq!(packets.len(), 1);
+            let msg = DnsIncoming::new(packets.remove(0), interface_id).unwrap();
+            assert_eq!(msg.questions().len(), 1);
+
+            let mut known: Vec<String> = msg
+                .answers()
+                .iter()
+                .filter_map(|r| r.any().downcast_ref::<DnsPointer>())
+                .map(|ptr| ptr.alias().trim_end_matches(ty).to_string())
+                .collect();
+            known.sort();
+            known
+        };
+
+        assert_eq!(known_on(&intf_a), ["only-a.", "shared."]);
+        assert_eq!(known_on(&intf_b), ["only-b.", "shared."]);
+        assert!(known_on(&intf_new).is_empty());
     }
 
     /// Two devices on different links use the same names. A goodbye from one of them
