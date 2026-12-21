@@ -4709,27 +4709,15 @@ impl Zeroconf {
                 let mut timers = Vec::new();
 
                 for (if_index, intf) in self.my_intfs.iter() {
-                    if let Some(sock) = self.ipv4_sock.as_ref() {
+                    for sock in self.ipv4_sock.iter().chain(self.ipv6_sock.iter()) {
                         let packet = self.unregister_service(&info, intf, &sock.pktinfo);
                         // repeat for one time just in case some peers miss the message
                         if !repeating && !packet.is_empty() {
                             let next_time = Instant::now() + Duration::from_millis(120);
+                            let is_ipv4 = sock.pktinfo.domain() == Domain::IPV4;
                             self.retransmissions.push(ReRun {
                                 next_time,
-                                command: Command::UnregisterResend(packet, *if_index, true),
-                            });
-                            timers.push(next_time);
-                        }
-                    }
-
-                    // ipv6
-                    if let Some(sock) = self.ipv6_sock.as_ref() {
-                        let packet = self.unregister_service(&info, intf, &sock.pktinfo);
-                        if !repeating && !packet.is_empty() {
-                            let next_time = Instant::now() + Duration::from_millis(120);
-                            self.retransmissions.push(ReRun {
-                                next_time,
-                                command: Command::UnregisterResend(packet, *if_index, false),
+                                command: Command::UnregisterResend(packet, *if_index, is_ipv4),
                             });
                             timers.push(next_time);
                         }
