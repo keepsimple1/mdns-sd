@@ -1441,6 +1441,7 @@ impl DnsRegistry {
     }
 
     /// Returns the renamed name if a name change exists, otherwise returns the original name.
+    /// The input `name` must be the original name, case-sensitive.
     pub(crate) fn resolve_name<'a>(&'a self, name: &'a str) -> &'a str {
         match self.name_changes.get(name) {
             Some(new_name) => new_name,
