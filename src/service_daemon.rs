@@ -1305,7 +1305,7 @@ struct Zeroconf {
     /// A common socket for IPv6 interfaces. It's None if IPv6 is disabled in OS kernel.
     ipv6_sock: Option<MyUdpSocket>,
 
-    /// Local registered services， keyed by service full names.
+    /// Locally registered services, keyed by service full names, in lowercase.
     my_services: HashMap<String, ServiceInfo>,
 
     /// Received DNS records.
@@ -4111,11 +4111,12 @@ impl Zeroconf {
                 }
 
                 let query_name = q_name.to_lowercase();
-                let service_opt = self
-                    .my_services
-                    .iter()
-                    .find(|(k, _v)| dns_registry.resolve_name(k.as_str()) == query_name)
-                    .map(|(_, v)| v);
+                let service_opt = self.my_services.values().find(|service| {
+                    dns_registry
+                        .resolve_name(service.get_fullname())
+                        .to_lowercase()
+                        == query_name
+                });
 
                 let Some(service) = service_opt else {
                     continue;
@@ -4806,7 +4807,9 @@ impl Zeroconf {
     }
 
     fn exec_command_register_resend(&mut self, fullname: String, if_index: u32) -> MyResult<()> {
-        let Some(info) = self.my_services.get_mut(&fullname) else {
+        // `fullname` keeps its original case, as `resolve_name` below needs it,
+        // while the keys of `my_services` are lowercase.
+        let Some(info) = self.my_services.get_mut(&fullname.to_lowercase()) else {
             trace!("announce: cannot find such service {}", fullname);
             return Ok(());
         };
@@ -10856,6 +10859,93 @@ mod tests {
                 None
             }
             Err(error) => panic!("receiving test response: {}", error),
+        }
+    }
+
+    /// `my_services` is keyed by the lowercased full name, but `RegisterResend`
+    /// carries the original one: the second announcement must still find it.
+    #[test]
+    fn test_register_resend_with_uppercase_name() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+
+        // Renamed on this interface before: the resend must report the new name.
+        let original = "My Phone._negative-test._tcp.local.";
+        let new_name = "My Phone (2)._negative-test._tcp.local.";
+        daemon
+            .dns_registry_map
+            .entry(index)
+            .or_insert_with(super::DnsRegistry::new)
+            .name_changes
+            .insert(original.to_string(), new_name.to_string());
+
+        register_negative_answer_test_service(
+            &mut daemon,
+            index,
+            "My Phone",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+
+        // Take the resend as it was queued by the first announcement.
+        let position = daemon
+            .retransmissions
+            .iter()
+            .position(|rerun| matches!(rerun.command, super::Command::RegisterResend(_, _)))
+            .expect("the first announcement schedules a second one");
+        let rerun = daemon.retransmissions.remove(position);
+        let super::Command::RegisterResend(fullname, if_index) = rerun.command else {
+            unreachable!()
+        };
+        assert_eq!(fullname, original);
+
+        let (sender, monitor) = flume::unbounded();
+        daemon.monitors.push(sender);
+
+        daemon
+            .exec_command_register_resend(fullname, if_index)
+            .unwrap();
+
+        let announced = monitor.try_iter().any(
+            |event| matches!(event, super::DaemonEvent::Announce(name, _) if name == new_name),
+        );
+        assert!(announced, "the second announcement was not sent");
+    }
+
+    /// After a name conflict, queries are answered for the new name and not for
+    /// the old one, whatever the case of the names.
+    #[test]
+    fn test_query_renamed_service_with_uppercase_name() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        register_negative_answer_test_service(
+            &mut daemon,
+            index,
+            "My Phone",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let old_name = "My Phone._negative-test._tcp.local.";
+        let new_name = "My Phone (2)._negative-test._tcp.local.";
+        daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .name_changes
+            .insert(old_name.to_string(), new_name.to_string());
+
+        for rr_type in [RRType::SRV, RRType::TXT] {
+            for name in [new_name.to_string(), new_name.to_lowercase()] {
+                let response =
+                    query_negative_answer_test_daemon(&mut daemon, index, &name, &[rr_type])
+                        .unwrap_or_else(|| panic!("no answer to {} query for {}", rr_type, name));
+                assert_eq!(response.answers().len(), 1);
+                assert_eq!(response.answers()[0].get_type(), rr_type);
+                assert_eq!(response.answers()[0].get_name(), name);
+            }
+
+            assert!(
+                query_negative_answer_test_daemon(&mut daemon, index, old_name, &[rr_type])
+                    .is_none(),
+                "answered a {} query for the name given up",
+                rr_type
+            );
         }
     }
 
