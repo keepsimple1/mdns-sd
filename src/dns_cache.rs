@@ -776,14 +776,15 @@ impl DnsCache {
             .collect()
     }
 
-    /// Returns a list of Known Answer for a given question of `name` with `qtype`.
-    /// The timestamp `now` is passed in to check TTL.
+    /// Returns a list of Known Answer for a given question of `name` with `qtype`,
+    /// to be sent on `intf`. The timestamp `now` is passed in to check TTL.
     ///
     /// Reference:  RFC 6762 section 7.1
     pub(crate) fn get_known_answers<'a>(
         &'a self,
         name: &str,
         qtype: RRType,
+        intf: &InterfaceId,
         now: Instant,
     ) -> Vec<&'a DnsRecordIntf> {
         let records_opt = match qtype {
@@ -805,23 +806,12 @@ impl DnsCache {
         // ..a Multicast DNS querier SHOULD NOT include
         // records in the Known-Answer list whose remaining TTL is less than
         // half of their original TTL.
-        //
-        // The known answers are sent on all interfaces, but each interface has its own
-        // copy of a PTR. Include a PTR once, and only if no copy is past its half-life.
-        // Otherwise a fresh copy would suppress the answer that refreshes an old one.
-        let stale: HashSet<&str> = records
-            .iter()
-            .filter(|r| r.record.get_record().halflife_passed(now))
-            .filter_map(ptr_alias)
-            .collect();
-        let mut seen = HashSet::new();
         records
             .iter()
             .filter(|r| {
-                !r.record.get_record().is_unique() && !r.record.get_record().halflife_passed(now)
-            })
-            .filter(|r| {
-                ptr_alias(r).map_or(true, |alias| !stale.contains(alias) && seen.insert(alias))
+                r.src_intf == *intf
+                    && !r.record.get_record().is_unique()
+                    && !r.record.get_record().halflife_passed(now)
             })
             .collect()
     }
@@ -1479,27 +1469,38 @@ mod tests {
         assert!(result.removed_instances[TY_DOMAIN].contains(INSTANCE));
     }
 
-    /// A PTR cached for two interfaces is one known answer, and none at all once one
-    /// of its copies is past its half-life and needs an answer.
+    /// A PTR is a known answer only on the interfaces it was received on, and only
+    /// until the copy of that interface is past its half-life.
     #[test]
     fn test_known_answers_with_two_interfaces() {
         let (intf_a, intf_b) = (make_intf("en0", 1), make_intf("en1", 2));
         let mut cache = DnsCache::new();
-        let count = |cache: &DnsCache| {
-            cache
-                .get_known_answers(TY_DOMAIN, RRType::PTR, Instant::now())
-                .len()
+        // The number of known answers on each interface.
+        let counts = |cache: &DnsCache| {
+            let count = |intf: &MyIntf| {
+                cache
+                    .get_known_answers(
+                        TY_DOMAIN,
+                        RRType::PTR,
+                        &InterfaceId::from(intf),
+                        Instant::now(),
+                    )
+                    .len()
+            };
+            (count(&intf_a), count(&intf_b))
         };
 
         add(&mut cache, &intf_a, ptr(4500));
+        assert_eq!(counts(&cache), (1, 0));
+
         add(&mut cache, &intf_b, ptr(4500));
-        assert_eq!(count(&cache), 1);
+        assert_eq!(counts(&cache), (1, 1));
 
         cache.age_records(Duration::from_secs(3000));
         add(&mut cache, &intf_b, ptr(4500));
-        assert_eq!(count(&cache), 0);
+        assert_eq!(counts(&cache), (0, 1));
 
         add(&mut cache, &intf_a, ptr(4500));
-        assert_eq!(count(&cache), 1);
+        assert_eq!(counts(&cache), (1, 1));
     }
 }
