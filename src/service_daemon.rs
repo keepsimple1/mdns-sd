@@ -5779,8 +5779,7 @@ fn send_dns_outgoing(
     )
 }
 
-/// Creates a query for `questions` to be sent on `intf`, with the known answers that
-/// were received on `intf`.
+/// Creates a query for `questions`, with the known answers, to be sent on `intf`.
 fn query_with_known_answers(
     cache: &DnsCache,
     questions: &[(&str, RRType)],
@@ -11842,7 +11841,7 @@ mod tests {
         assert_eq!(resolved_subtypes(&receiver), vec![subtypes(&[sub_b])]);
     }
 
-    /// The query sent on an interface has only the known answers received on it, so
+    /// The query sent on an interface has only the known answers for that interface, so
     /// that it does not suppress the answers of hosts on that link.
     #[test]
     fn test_query_has_known_answers_of_its_interface() {
