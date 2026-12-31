@@ -787,6 +787,18 @@ impl ServiceDaemon {
         Ok(resp_r)
     }
 
+    /// Observes incoming questions for this exact service type (ASCII case insensitive).
+    /// No registration or active browse is required. This includes locally looped
+    /// queries. Each matching question generates one hint. A slow consumer loses
+    /// hints when its separate queue fills, without interrupting service discovery.
+    /// Drop the receiver to stop monitoring.
+    pub fn monitor_queries(&self, service_type: &str) -> Result<Receiver<QueryEvent>> {
+        check_domain_suffix(service_type)?;
+        let (sender, receiver) = bounded(100);
+        self.send_cmd(Command::MonitorQueries(service_type.to_owned(), sender))?;
+        Ok(receiver)
+    }
+
     /// Shuts down the daemon thread and returns a channel to receive the status.
     ///
     /// # Errors
@@ -1314,6 +1326,8 @@ struct Zeroconf {
     /// Registered service records, keyed by interface index.
     dns_registry_map: HashMap<u32, DnsRegistry>,
 
+    query_monitors: Vec<(String, Sender<QueryEvent>)>,
+
     /// Active "Browse" commands.
     service_queriers: HashMap<String, Sender<ServiceEvent>>, // <ty_domain, channel::sender>
 
@@ -1694,6 +1708,7 @@ impl Zeroconf {
             cache: DnsCache::new(),
             dns_registry_map,
             hostname_resolvers: HashMap::new(),
+            query_monitors: Vec::new(),
             service_queriers: HashMap::new(),
             browse_options: HashMap::new(),
             retransmissions: Vec::new(),
@@ -3964,6 +3979,29 @@ impl Zeroconf {
             return;
         }
 
+        self.query_monitors.retain(|(service, sender)| {
+            if sender.is_disconnected() {
+                return false;
+            }
+            for q in msg.questions() {
+                if q.is_class_in_or_any() && service.eq_ignore_ascii_case(q.entry_name()) {
+                    let hint = QueryEvent {
+                        interface: if_index,
+                        source: querier_addr,
+                        destination: dst,
+                        rr_type: q.entry_type(),
+                        unicast_response: q.unicast_response_requested(),
+                    };
+                    match sender.try_send(hint) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => break,
+                        Err(TrySendError::Disconnected(_)) => return false,
+                    }
+                }
+            }
+            true
+        });
+
         let (mut out, delayed) = self.build_query_response(&msg, if_index, is_ipv4, legacy_querier);
         // Defer responses with shared (PTR) answers (RFC 6762 §6).
         if delayed {
@@ -4428,6 +4466,11 @@ impl Zeroconf {
 
             Command::Monitor(resp_s) => {
                 self.monitors.push(resp_s);
+            }
+
+            Command::MonitorQueries(service, sender) => {
+                self.query_monitors.retain(|(_, tx)| !tx.is_disconnected());
+                self.query_monitors.push((service, sender));
             }
 
             Command::SetOption(daemon_opt) => {
@@ -5416,6 +5459,23 @@ pub enum HostnameResolutionEvent {
     SearchStopped(String),
 }
 
+/// One question observed by [`ServiceDaemon::monitor_queries`].
+/// Its source is an unverified hint, including when the destination is multicast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueryEvent {
+    /// Index of the receiving network interface.
+    pub interface: u32,
+    /// Sender's UDP address, including the source port.
+    pub source: SocketAddr,
+    /// IP destination of the datagram.
+    pub destination: IpAddr,
+    /// Resource record type requested by this question.
+    pub rr_type: RRType,
+    /// Whether the question has its QU bit set (RFC 6762 section 5.4).
+    pub unicast_response: bool,
+}
+
 /// Some notable events from the daemon besides [`ServiceEvent`].
 /// These events are expected to happen infrequently.
 #[derive(Clone, Debug)]
@@ -5505,6 +5565,7 @@ enum Command {
 
     /// Monitor noticeable events in the daemon.
     Monitor(Sender<DaemonEvent>),
+    MonitorQueries(String, Sender<QueryEvent>),
 
     SetOption(DaemonOption),
 
@@ -5531,6 +5592,7 @@ impl fmt::Display for Command {
             Self::GetStatus(_) => write!(f, "Command GetStatus"),
             Self::GetMetrics(_) => write!(f, "Command GetMetrics"),
             Self::Monitor(_) => write!(f, "Command Monitor"),
+            Self::MonitorQueries(..) => write!(f, "Command MonitorQueries"),
             Self::Register(_) => write!(f, "Command Register"),
             Self::RegisterResend(_, _) => write!(f, "Command RegisterResend"),
             Self::SetOption(_) => write!(f, "Command SetOption"),
@@ -8142,6 +8204,67 @@ mod tests {
         ask_any(&mut daemon, &fullname);
         assert_eq!(daemon.delayed_responses.len(), 1);
         assert_eq!(daemon.counters.get(&respond), Some(&2));
+    }
+
+    #[test]
+    fn query_monitors_filter_and_drop_hints_independently() {
+        let mut daemon = new_test_zeroconf();
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let index = daemon.intfs_with_ip(&local).next().unwrap();
+        let source = (Ipv4Addr::LOCALHOST, 49152).into();
+        let (slow, backlog) = flume::bounded(1);
+        let (fast, events) = flume::bounded(4);
+        for sender in [slow, fast] {
+            daemon.exec_command(
+                super::Command::MonitorQueries(HTTP_SERVICE_TYPE.into(), sender),
+                false,
+            );
+        }
+        let (browse, services) = flume::bounded(1);
+        daemon
+            .service_queriers
+            .insert(HTTP_SERVICE_TYPE.into(), browse);
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question(PRINTER_SUBTYPE, RRType::PTR);
+        query.add_question("_HTTP._tcp.local.", RRType::PTR);
+        let mut packet = query.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        let end = packet.len();
+        packet[end - 2..]
+            .copy_from_slice(&(CLASS_IN | crate::dns_parser::CLASS_UNICAST_RESPONSE).to_be_bytes());
+        let decode = || {
+            DnsIncoming::new(
+                packet.clone(),
+                InterfaceId {
+                    index,
+                    name: "test".into(),
+                },
+            )
+            .unwrap()
+        };
+        daemon.handle_query(
+            decode(),
+            index,
+            (Ipv4Addr::new(192, 0, 2, 5), 1234).into(),
+            local,
+        );
+        assert!(events.is_empty());
+        for _ in 0..2 {
+            daemon.handle_query(decode(), index, source, GROUP_ADDR_V4.into());
+            let hint = events.try_recv().unwrap();
+            assert_eq!(hint.interface, index);
+            assert_eq!(hint.source, source);
+            assert_eq!(hint.destination, IpAddr::V4(GROUP_ADDR_V4));
+            assert_eq!(hint.rr_type, RRType::PTR);
+            assert!(hint.unicast_response);
+            assert!(events.is_empty());
+        }
+        assert_eq!(backlog.len(), 1);
+        backlog.try_recv().unwrap();
+        drop(events);
+        daemon.handle_query(decode(), index, source, GROUP_ADDR_V4.into());
+        assert_eq!(backlog.try_recv().unwrap().source, source);
+        assert_eq!(daemon.query_monitors.len(), 1);
+        assert!(services.is_empty() && !services.is_disconnected());
     }
 
     #[test]
