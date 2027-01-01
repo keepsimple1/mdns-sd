@@ -473,6 +473,7 @@ impl DnsCache {
     pub(crate) fn evict_expired_services(&mut self, now: Instant) -> RemovalResult {
         let mut removed_instances = HashMap::new();
         let mut modified_instances = HashSet::new();
+        let mut srv_removed = HashSet::new();
 
         // Check all ty_domain in the cache by following all PTR records, regardless
         // if the ty_domain is actively queried or not.
@@ -487,14 +488,19 @@ impl DnsCache {
 
                         if srv_records.is_empty() {
                             debug!("expired SRV for {}: {:?}", ty_domain, instance_name);
-                            removed_instances
-                                .entry(ty_domain.to_string())
-                                .or_insert_with(HashSet::new)
-                                .insert(instance_name.to_string());
+                            srv_removed.insert(instance_name.to_string());
 
                             // don't keep empty value for this key.
                             self.srv.remove(instance_name);
                         }
+                    }
+
+                    // An instance with subtypes is listed under several PTR names.
+                    if srv_removed.contains(instance_name) {
+                        removed_instances
+                            .entry(ty_domain.to_string())
+                            .or_insert_with(HashSet::new)
+                            .insert(instance_name.to_string());
                     }
 
                     // evict expired TXT records of this instance
@@ -1312,8 +1318,12 @@ mod tests {
     const INSTANCE: &str = "my-svc._http._tcp.local.";
     const UNIQUE: u16 = CLASS_IN | CLASS_CACHE_FLUSH;
 
+    fn ptr_for(ty_domain: &str, ttl: u32) -> DnsRecordBox {
+        DnsPointer::new(ty_domain, RRType::PTR, CLASS_IN, ttl, INSTANCE.to_string()).boxed()
+    }
+
     fn ptr(ttl: u32) -> DnsRecordBox {
-        DnsPointer::new(TY_DOMAIN, RRType::PTR, CLASS_IN, ttl, INSTANCE.to_string()).boxed()
+        ptr_for(TY_DOMAIN, ttl)
     }
 
     fn srv(port: u16, ttl: u32) -> DnsRecordBox {
@@ -1425,6 +1435,39 @@ mod tests {
         cache.age_records(Duration::from_secs(2));
         let result = cache.evict_expired_services(Instant::now());
         assert!(result.removed_instances[TY_DOMAIN].contains(INSTANCE));
+    }
+
+    /// When an instance's SRV record expires, it is reported as removed under its
+    /// service type and every subtype PTR name that points to it.
+    #[test]
+    fn test_expired_srv_removes_instance_under_all_subtypes() {
+        let intf = make_intf("en0", 1);
+        let subtypes = [
+            "_a._sub._http._tcp.local.",
+            "_b._sub._http._tcp.local.",
+            "_c._sub._http._tcp.local.",
+            "_d._sub._http._tcp.local.",
+        ];
+        let mut cache = DnsCache::new();
+        add(&mut cache, &intf, ptr(4500));
+        for sub in subtypes {
+            add(&mut cache, &intf, ptr_for(sub, 4500));
+        }
+        add(&mut cache, &intf, srv(80, 10));
+
+        cache.age_records(Duration::from_secs(20));
+        let result = cache.evict_expired_services(Instant::now());
+
+        for name in std::iter::once(TY_DOMAIN).chain(subtypes) {
+            assert!(
+                result
+                    .removed_instances
+                    .get(name)
+                    .is_some_and(|instances| instances.contains(INSTANCE)),
+                "expected {INSTANCE} in removed_instances for {name}, got {:?}",
+                result.removed_instances
+            );
+        }
     }
 
     /// When the SRV record in use expires and another interface has a different one,
