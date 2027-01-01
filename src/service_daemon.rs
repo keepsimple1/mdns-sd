@@ -1564,7 +1564,7 @@ fn add_intf_addr(
 /// Creates a socket for sending and receiving multicast packets on `addr`.
 /// Works for both IPv4 and IPv6.
 ///
-/// Failing to set the multicast TTL is only logged, since the socket still
+/// Failing to set either TTL is only logged, since the socket still
 /// works with the OS default.
 fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
     let sock = new_socket(addr, true)?;
@@ -1572,7 +1572,6 @@ fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
     // Per RFC 6762 section 11:
     // "All Multicast DNS responses (including responses sent via unicast) SHOULD
     // be sent with IP TTL set to 255."
-    // Here we set the TTL to 255 for multicast as we don't support unicast yet.
     let ttl_result = match addr {
         SocketAddr::V4(_) => sock.set_multicast_ttl_v4(255),
         SocketAddr::V6(_) => sock.set_multicast_hops_v6(255),
@@ -1581,8 +1580,18 @@ fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
         debug!("failed to set multicast TTL on {addr}: {e}");
     }
 
-    // This clones the socket.
-    MyUdpSocket::new(sock).map_err(|e| e_fmt!("create MyUdpSocket for {}: {}", addr, e))
+    // Legacy replies use the same socket, but separate unicast IP options.
+    let socket =
+        MyUdpSocket::new(sock).map_err(|e| e_fmt!("create MyUdpSocket for {addr}: {e}"))?;
+    let sender = socket2::SockRef::from(&socket.mio);
+    let result = match addr {
+        SocketAddr::V4(_) => sender.set_ttl_v4(255),
+        SocketAddr::V6(_) => sender.set_unicast_hops_v6(255),
+    };
+    if let Err(e) = result {
+        debug!("failed to set unicast TTL on {addr}: {e}");
+    }
+    Ok(socket)
 }
 
 /// The IPv4 and IPv6 multicast sockets of a daemon, or why each failed.
@@ -8280,6 +8289,21 @@ mod tests {
         );
 
         daemon.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_unicast_response_hop_limits() {
+        let v4 = new_multicast_socket((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+        let sender = socket2::SockRef::from(&v4.mio);
+        assert_eq!(sender.ttl_v4().unwrap(), 255);
+        assert_eq!(sender.multicast_ttl_v4().unwrap(), 255);
+
+        if UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok() {
+            let v6 = new_multicast_socket((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+            let sender = socket2::SockRef::from(&v6.mio);
+            assert_eq!(sender.unicast_hops_v6().unwrap(), 255);
+            assert_eq!(sender.multicast_hops_v6().unwrap(), 255);
+        }
     }
 
     #[test]
