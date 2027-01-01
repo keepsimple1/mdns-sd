@@ -133,7 +133,8 @@
 //! - DNS:    [RFC 1035](https://tools.ietf.org/html/rfc1035)
 //!
 //! We focus on the common use cases at first, and currently have the following limitations:
-//! - Only support multicast, not unicast send/recv.
+//! - Legacy queries from an ephemeral port receive unicast replies. The QU bit
+//!   alone does not trigger a unicast response.
 //! - Only support 32-bit or bigger platforms, not 16-bit platforms.
 //!
 //! # Use logging in tests and examples
