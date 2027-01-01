@@ -2736,6 +2736,10 @@ impl Zeroconf {
         // The key has to be lower case letter as DNS record name is case insensitive.
         // The info will have the original name.
         let service_fullname = info.get_fullname().to_lowercase();
+        // An old goodbye must not withdraw the new registration.
+        self.retransmissions.retain(|r| {
+            !matches!(&r.command, Command::UnregisterResend(name, ..) if *name == service_fullname)
+        });
         self.my_services.insert(service_fullname, info);
     }
 
@@ -4405,7 +4409,7 @@ impl Zeroconf {
                 self.exec_command_unregister(repeating, fullname, resp_s);
             }
 
-            Command::UnregisterResend(packet, if_index, is_ipv4) => {
+            Command::UnregisterResend(_, packet, if_index, is_ipv4) => {
                 self.exec_command_unregister_resend(packet, if_index, is_ipv4);
             }
 
@@ -4701,7 +4705,12 @@ impl Zeroconf {
                             let is_ipv4 = sock.pktinfo.domain() == Domain::IPV4;
                             self.retransmissions.push(ReRun {
                                 next_time,
-                                command: Command::UnregisterResend(packet, *if_index, is_ipv4),
+                                command: Command::UnregisterResend(
+                                    fullname.clone(),
+                                    packet,
+                                    *if_index,
+                                    is_ipv4,
+                                ),
                             });
                             timers.push(next_time);
                         }
@@ -4712,8 +4721,12 @@ impl Zeroconf {
                     self.add_timer(t);
                 }
 
+                self.retransmissions.retain(|r| {
+                    !matches!(&r.command, Command::RegisterResend(name, _) if name == info.get_fullname())
+                });
                 for dns_registry in self.dns_registry_map.values_mut() {
                     dns_registry.forget_announced_service(&fullname);
+                    dns_registry.stop_probing_service(&info, &self.my_services);
                 }
 
                 self.increase_counter(Counter::Unregister, 1);
@@ -5485,7 +5498,7 @@ enum Command {
     RegisterResend(String, u32), // (fullname)
 
     /// Resend unregister packet.
-    UnregisterResend(Vec<u8>, u32, bool), // (packet content, if_index, is_ipv4)
+    UnregisterResend(String, Vec<u8>, u32, bool), // (lowercase fullname, packet, if_index, is_ipv4)
 
     /// Stop browsing a service type
     StopBrowse(String), // (ty_domain)
@@ -5538,7 +5551,7 @@ impl fmt::Display for Command {
             Self::StopBrowse(_) => write!(f, "Command StopBrowse"),
             Self::StopResolveHostname(_) => write!(f, "Command StopResolveHostname"),
             Self::Unregister(_, _) => write!(f, "Command Unregister"),
-            Self::UnregisterResend(_, _, _) => write!(f, "Command UnregisterResend"),
+            Self::UnregisterResend(..) => write!(f, "Command UnregisterResend"),
             Self::Resolve(_, _) => write!(f, "Command Resolve"),
             Self::Verify(_, _) => write!(f, "Command VerifyResource"),
             Self::InvalidIntfAddrs(_) => write!(f, "Command InvalidIntfAddrs"),
@@ -7110,6 +7123,8 @@ mod tests {
             "a service that was never announced must not send goodbyes"
         );
 
+        assert!(daemon.dns_registry_map[&index].probing.is_empty());
+
         // Unregistered after the announcement: goodbyes go out as before.
         let fullname = register(&mut daemon, "announced");
         for probe in daemon
@@ -7130,6 +7145,106 @@ mod tests {
         assert!(
             unregister(&mut daemon, &fullname),
             "an announced service must send goodbyes"
+        );
+    }
+
+    #[test]
+    fn test_unregister_during_shared_host_probe() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let host = "shared.local.";
+        daemon.my_intfs.get_mut(&index).unwrap().addrs =
+            HashSet::from([test_ifaddr_v4(Ipv4Addr::LOCALHOST)]);
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let alias = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let service = ServiceInfo::new(
+            "_goodbye-set._tcp.local.",
+            "Leaving",
+            host,
+            &[local, alias][..],
+            8080,
+            None,
+        )
+        .unwrap();
+        let name = service.get_fullname().to_lowercase();
+        daemon.register_service(service);
+        let other = register_goodbye_test_service(&mut daemon, "other", host);
+        assert!(daemon.dns_registry_map[&index].is_address_probing(host, &alias));
+        assert!(unregister_goodbyes(&mut daemon, index, &name).is_empty());
+
+        let registry = daemon.dns_registry_map.get_mut(&index).unwrap();
+        let (probe, _) = check_probing(
+            registry,
+            &mut daemon.timers,
+            Instant::now() + Duration::from_millis(300),
+        );
+        let names: HashSet<_> = probe.questions().iter().map(|q| q.entry_name()).collect();
+        assert_eq!(names, HashSet::from([other.as_str(), host]));
+        assert!(registry.is_address_probing(host, &local));
+        assert!(!registry.is_address_probing(host, &alias));
+        finish_probes(&mut daemon, index);
+        assert_eq!(
+            daemon.my_services[&other].get_status(index),
+            ServiceStatus::Announced
+        );
+    }
+
+    #[test]
+    fn test_unregister_preserves_multicast_rate_limit() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let name = register_goodbye_test_service(&mut daemon, "limit", "limit.local.");
+        finish_probes(&mut daemon, index);
+        let mut repeat = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        for record in daemon.dns_registry_map[&index].announced(&name, true) {
+            repeat.add_answer_box(record.clone());
+        }
+        assert!(repeat.answers_count() > 0);
+        let now = Instant::now();
+        unregister_goodbyes(&mut daemon, index, &name);
+        let registry = daemon.dns_registry_map.get_mut(&index).unwrap();
+        registry.apply_multicast_rate_limit(&mut repeat, now, true, Duration::from_secs(1));
+        assert_eq!(repeat.answers_count(), 0);
+    }
+
+    #[test]
+    fn test_unregister_then_register_same_name() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let host = "again.local.";
+        let name = register_goodbye_test_service(&mut daemon, "Again", host);
+        let other = register_goodbye_test_service(&mut daemon, "other", "other.local.");
+        finish_probes(&mut daemon, index);
+        let (tx, rx) = flume::bounded(1);
+        daemon.exec_command_unregister(false, name.clone(), tx);
+        assert!(matches!(rx.try_recv(), Ok(super::UnregisterStatus::OK)));
+        let pending = daemon
+            .retransmissions
+            .iter()
+            .filter_map(|r| match &r.command {
+                super::Command::RegisterResend(service, _) => Some(service.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(pending, [other.as_str()]);
+        assert!(daemon
+            .retransmissions
+            .iter()
+            .any(|r| matches!(r.command, super::Command::UnregisterResend(..))));
+
+        assert_eq!(
+            register_goodbye_test_service(&mut daemon, "again", host),
+            name
+        );
+        assert_eq!(
+            daemon.my_services[&name].get_status(index),
+            ServiceStatus::Probing
+        );
+        assert!(!daemon
+            .retransmissions
+            .iter()
+            .any(|r| matches!(r.command, super::Command::UnregisterResend(..))));
+        finish_probes(&mut daemon, index);
+        assert_eq!(
+            daemon.my_services[&name].get_status(index),
+            ServiceStatus::Announced
         );
     }
 
@@ -7170,7 +7285,7 @@ mod tests {
         // A resend is scheduled with each goodbye packet that was sent.
         let mut records = Vec::new();
         for rerun in daemon.retransmissions.drain(..) {
-            let super::Command::UnregisterResend(packet, _, _) = rerun.command else {
+            let super::Command::UnregisterResend(_, packet, _, _) = rerun.command else {
                 continue;
             };
             let interface = InterfaceId {
@@ -7393,6 +7508,9 @@ mod tests {
         );
 
         let records = unregister_goodbyes(&mut daemon, index, &fullname);
+        let registry = &daemon.dns_registry_map[&index];
+        assert!(registry.probing.is_empty());
+        assert_eq!(registry.resolve_name(hostname), hostname);
         assert_eq!(
             goodbye_types(&records),
             vec![RRType::PTR, RRType::TXT, RRType::SRV]

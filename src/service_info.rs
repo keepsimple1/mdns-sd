@@ -1373,6 +1373,49 @@ impl DnsRegistry {
         self.announced_v6.remove(&service);
     }
 
+    /// Release the instance and any host addresses no remaining service uses.
+    /// Keep the multicast rate limits across a quick unregister/register cycle.
+    pub(crate) fn stop_probing_service(
+        &mut self,
+        service: &ServiceInfo,
+        remaining: &HashMap<String, ServiceInfo>,
+    ) {
+        let instance = service.get_fullname();
+        let renamed = self.name_changes.remove(instance);
+        let name = renamed.as_deref().unwrap_or(instance);
+        self.probing.remove(name);
+        self.active.remove(name);
+
+        // Services sharing a hostname can advertise different sets of addresses.
+        let host = service.get_hostname();
+        let name = self.name_changes.get(host).map_or(host, String::as_str);
+        let still_owned = |record: &DnsRecordBox| {
+            let Some(addr) = record.any().downcast_ref::<DnsAddress>() else {
+                return true;
+            };
+            remaining.values().any(|other| {
+                other.get_hostname().eq_ignore_ascii_case(host)
+                    && other.get_addresses().contains(&addr.ip())
+            })
+        };
+        if let Some(probe) = self.probing.get_mut(name) {
+            probe.waiting_services.remove(instance);
+            probe.records.retain(still_owned);
+            if probe.records.is_empty() {
+                self.probing.remove(name);
+            }
+        }
+        if let Some(records) = self.active.get_mut(name) {
+            records.retain(still_owned);
+            if records.is_empty() {
+                self.active.remove(name);
+            }
+        }
+        if !self.probing.contains_key(name) && !self.active.contains_key(name) {
+            self.name_changes.remove(host);
+        }
+    }
+
     /// Forgets every announced record under `name`, and every PTR pointing to
     /// it, after a conflict gave `name` to another responder.
     pub(crate) fn forget_announced_name(&mut self, name: &str) {
