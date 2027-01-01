@@ -787,15 +787,23 @@ impl ServiceDaemon {
         Ok(resp_r)
     }
 
-    /// Observes incoming questions for this exact service type (ASCII case insensitive).
-    /// No registration or active browse is required. This includes locally looped
-    /// queries. Each matching question generates one hint. A slow consumer loses
-    /// hints when its separate queue fills, without interrupting service discovery.
-    /// Drop the receiver to stop monitoring.
+    /// Observes incoming questions for an exact service type, ignoring ASCII case.
+    /// This does not start a browse, register a service or send any packets.
+    /// Locally looped queries are included. Each matching IN or ANY question
+    /// produces a [`QueryEvent`], even when the daemon has no answer.
+    ///
+    /// Each subscription has a separate bounded queue. New events are dropped
+    /// when that queue fills. Drop the receiver to stop monitoring.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid service type suffix, [`Error::Again`] if
+    /// the command queue is full, or [`Error::DaemonShutdown`] after shutdown.
     pub fn monitor_queries(&self, service_type: &str) -> Result<Receiver<QueryEvent>> {
-        check_domain_suffix(service_type)?;
+        let service_type = service_type.to_ascii_lowercase();
+        check_domain_suffix(&service_type)?;
         let (sender, receiver) = bounded(100);
-        self.send_cmd(Command::MonitorQueries(service_type.to_owned(), sender))?;
+        self.send_cmd(Command::MonitorQueries(service_type, sender))?;
         Ok(receiver)
     }
 
@@ -1876,7 +1884,7 @@ impl Zeroconf {
     /// 2. Stops all active browse operations
     /// 3. Stops all active hostname resolution operations
     /// 4. Clears all retransmissions
-    /// 5. Drops all pending delayed responses
+    /// 5. Drops pending delayed responses and query subscriptions
     fn cleanup(&mut self) {
         debug!("Starting cleanup for shutdown");
 
@@ -1937,8 +1945,9 @@ impl Zeroconf {
         // 4. Clear all retransmissions
         self.retransmissions.clear();
 
-        // 5. Drop any pending delayed responses
+        // 5. Close query subscriptions before acknowledging shutdown.
         self.delayed_responses.clear();
+        self.query_monitors.clear();
 
         debug!("Cleanup completed");
     }
@@ -8204,6 +8213,33 @@ mod tests {
         ask_any(&mut daemon, &fullname);
         assert_eq!(daemon.delayed_responses.len(), 1);
         assert_eq!(daemon.counters.get(&respond), Some(&2));
+    }
+
+    #[test]
+    fn public_monitor_observes_queries_without_registration() {
+        let local = Ipv4Addr::LOCALHOST;
+        let port = UdpSocket::bind((local, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let daemon = ServiceDaemon::new_with_port(port).unwrap();
+        assert!(daemon.monitor_queries("host.local.").is_err());
+        let queries = daemon.monitor_queries("_HTTP._TCP.LOCAL.").unwrap();
+        // Wait for the subscription command to be processed before sending.
+        recv_status(&daemon.status().unwrap());
+        let peer = UdpSocket::bind((local, 0)).unwrap();
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question(HTTP_SERVICE_TYPE, RRType::PTR);
+        let packet = query.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        peer.send_to(&packet, (local, port)).unwrap();
+        let event = queries.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(event.source, peer.local_addr().unwrap());
+        assert_eq!(event.destination, IpAddr::V4(local));
+        assert_eq!(event.rr_type, RRType::PTR);
+        assert!(!event.unicast_response);
+        recv_status(&daemon.shutdown().unwrap());
+        assert!(queries.is_disconnected());
     }
 
     #[test]
