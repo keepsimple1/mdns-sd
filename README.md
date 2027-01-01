@@ -19,6 +19,27 @@ We are not using async/.await internally, instead we create a new thread to run 
 
 The API interacts with the daemon via [`flume`](https://crates.io/crates/flume) channels that work easily with both sync and async code. For more details, please see the [documentation](https://docs.rs/mdns-sd).
 
+## Observing service queries
+
+Use `monitor_queries` to see incoming questions without browsing or advertising
+that service. For example, a responder can observe demand for HTTP services.
+
+```rust
+use mdns_sd::{RRType, ServiceDaemon};
+
+let daemon = ServiceDaemon::new()?;
+let queries = daemon.monitor_queries("_http._tcp.local.")?;
+while let Ok(event) = queries.recv() {
+    if event.rr_type == RRType::PTR {
+        println!("HTTP query on interface {}", event.interface);
+    }
+}
+```
+
+Each subscription has its own bounded queue. A slow consumer can miss events.
+Queries may originate locally and the sender address is unverified. Drop the
+receiver to unsubscribe.
+
 ## Compatibility and Limitations
 
 This implementation is based on the following RFCs:

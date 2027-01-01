@@ -450,10 +450,15 @@ impl DnsQuestion {
         self.entry.class == CLASS_IN || self.entry.class == CLASS_ANY
     }
 
+    /// The high class bit means QU for questions and cache flush for records.
+    pub(crate) fn unicast_response_requested(&self) -> bool {
+        self.entry.cache_flush
+    }
+
     /// The qclass as written on the wire, including the QU bit if set.
     fn wire_class(&self) -> u16 {
         self.entry.class
-            | if self.entry.cache_flush {
+            | if self.unicast_response_requested() {
                 CLASS_UNICAST_RESPONSE
             } else {
                 0
@@ -3127,6 +3132,10 @@ mod tests {
                 incoming.questions()[0].is_class_in_or_any(),
                 should_match,
                 "wire class {wire_class:#06x}"
+            );
+            assert_eq!(
+                incoming.questions()[0].unicast_response_requested(),
+                wire_class & CLASS_UNICAST_RESPONSE != 0
             );
             if should_match {
                 let mut response = DnsOutgoing::new(FLAGS_QR_RESPONSE);
